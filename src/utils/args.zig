@@ -1,6 +1,7 @@
 const std = @import("std");
 const jobs_limit = @import("jobs");
 const size_fmt = @import("size_fmt");
+const ansi = @import("ansi");
 
 pub const Preset = enum { dev, media, logs };
 
@@ -45,6 +46,8 @@ pub const Args = struct {
     one_level: bool,
     /// -i, --interactive: TUIモードで起動
     interactive: bool,
+    /// --color: auto（既定）は端末かつ NO_COLOR が無効なときだけ色を付ける
+    color: ansi.ColorChoice,
     /// --exclude パターンバッファ
     exclude_buf: [MAX_PATTERNS][]const u8,
     exclude_count: u8,
@@ -152,6 +155,8 @@ const Parser = struct {
     compare_path: ?[]const u8 = null,
     one_level: bool = false,
     interactive: bool = false,
+    color: ansi.ColorChoice = .auto,
+    color_set: bool = false,
     exclude_buf: [MAX_PATTERNS][]const u8 = undefined,
     exclude_count: u8 = 0,
     only_buf: [MAX_PATTERNS][]const u8 = undefined,
@@ -258,6 +263,22 @@ const Parser = struct {
         self.compare_path = try optionValue(argv, index, option, inline_value, "file path argument");
     }
 
+    fn takeColor(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.color_set) return rejectDuplicate("--color");
+        self.color_set = true;
+        const value = try optionValue(argv, index, option, inline_value, "color mode (auto, always, never)");
+        if (std.mem.eql(u8, value, "auto")) {
+            self.color = .auto;
+        } else if (std.mem.eql(u8, value, "always")) {
+            self.color = .always;
+        } else if (std.mem.eql(u8, value, "never")) {
+            self.color = .never;
+        } else {
+            std.debug.print("error: invalid color value '{s}' (expected auto, always, or never)\n", .{value});
+            return error.InvalidArgument;
+        }
+    }
+
     fn takeFlag(option: []const u8, inline_value: ?[]const u8, slot: *bool) !void {
         try rejectInlineValue(option, inline_value);
         slot.* = true;
@@ -351,6 +372,8 @@ const Parser = struct {
             try takeFlag(name, inline_value, &self.one_level);
         } else if (std.mem.eql(u8, name, "--interactive")) {
             try takeFlag(name, inline_value, &self.interactive);
+        } else if (std.mem.eql(u8, name, "--color")) {
+            try self.takeColor(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--flat")) {
             try takeFlag(name, inline_value, &self.flat);
         } else if (std.mem.eql(u8, name, "--follow-links")) {
@@ -405,6 +428,7 @@ const Parser = struct {
             .compare_path = self.compare_path,
             .one_level = self.one_level,
             .interactive = self.interactive,
+            .color = self.color,
             .exclude_buf = self.exclude_buf,
             .exclude_count = self.exclude_count,
             .only_buf = self.only_buf,
@@ -562,6 +586,7 @@ test "default args" {
     try std.testing.expect(parsed.compare_path == null);
     try std.testing.expect(!parsed.one_level);
     try std.testing.expect(!parsed.interactive);
+    try std.testing.expectEqual(ansi.ColorChoice.auto, parsed.color);
     try std.testing.expectEqual(@as(u8, 0), parsed.exclude_count);
     try std.testing.expectEqual(@as(u8, 0), parsed.only_count);
 }
@@ -976,6 +1001,22 @@ test "equals form for strings, presets, and clamped jobs" {
 
 test "equals form still rejects conflicting outputs" {
     try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--save=a.json", "--json" }));
+}
+
+test "parse --color auto always and never" {
+    const auto_eq = try parseSlice(&.{"--color=auto"});
+    try std.testing.expectEqual(ansi.ColorChoice.auto, auto_eq.color);
+    const always = try parseSlice(&.{ "--color", "always" });
+    try std.testing.expectEqual(ansi.ColorChoice.always, always.color);
+    const never = try parseSlice(&.{"--color=never"});
+    try std.testing.expectEqual(ansi.ColorChoice.never, never.color);
+}
+
+test "invalid --color is rejected" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--color"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--color="}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--color=rainbow"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--color", "always", "--color=never" }));
 }
 
 test "repeating a value option is an error" {
