@@ -14,10 +14,12 @@ pub fn parseDays(s: []const u8) !u32 {
 
 /// mtime が now_sec から older_days 日以上前であれば true を返す。
 /// older_days が null の場合は常に true を返す（フィルタなし）。
-/// mtime: Unix エポック秒
+/// mtime が 0 以下のときは未取得なので、フィルタ適用中は古いと判定しない。
+/// mtime: Unix エポック秒。0 は不明。
 /// now_sec: 現在時刻の Unix エポック秒
 pub fn matchOlder(mtime: i64, now_sec: i64, older_days: ?u32) bool {
     const days = older_days orelse return true;
+    if (mtime <= 0) return false;
     const cutoff = now_sec - @as(i64, days) * 86400;
     return mtime < cutoff;
 }
@@ -51,12 +53,21 @@ test "matchOlder: 30d filter" {
 
     // mtime が cutoff より前 → 古い → true
     try std.testing.expect(matchOlder(cutoff - 1, now, 30));
-    try std.testing.expect(matchOlder(0, now, 30));
+    // 0 は未取得。古いとは判定しない。
+    try std.testing.expect(!matchOlder(0, now, 30));
 
     // mtime が cutoff 以降 → 新しい → false
     try std.testing.expect(!matchOlder(cutoff, now, 30));
     try std.testing.expect(!matchOlder(now, now, 30));
     try std.testing.expect(!matchOlder(cutoff + 1, now, 30));
+}
+
+test "matchOlder: unknown mtime is not old" {
+    const now: i64 = 1_700_000_000;
+    try std.testing.expect(!matchOlder(0, now, 30));
+    try std.testing.expect(!matchOlder(-1, now, 30));
+    // フィルタなしのときだけ、未取得でも通す。
+    try std.testing.expect(matchOlder(0, now, null));
 }
 
 test "matchOlder: 0d filter" {

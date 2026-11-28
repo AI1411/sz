@@ -47,8 +47,11 @@ fn buildDirEntry(
 
     // 子の合計サイズをこのノードに加算
     var subtotal: u64 = node.total_size.load(.monotonic);
+    // 配下ファイルの最大 mtime。ディレクトリ inode の mtime は使わない。
+    var content_mtime: i64 = node.mtime;
     for (children_list.items) |child| {
         subtotal += child.total_size;
+        if (child.mtime > content_mtime) content_mtime = child.mtime;
     }
 
     // 子を total_size 降順でソート
@@ -82,7 +85,7 @@ fn buildDirEntry(
         .dir_count = total_dir_count,
         .children = try children_list.toOwnedSlice(allocator),
         .depth = depth_u8,
-        .mtime = node.mtime,
+        .mtime = content_mtime,
     };
 }
 

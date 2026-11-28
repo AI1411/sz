@@ -34,6 +34,17 @@ fn getStatMtime(stat: posix.Stat) i64 {
     return 0;
 }
 
+fn noteFileMtime(content_mtime: *i64, dir: std.fs.Dir, name: []const u8, follow: bool) void {
+    const flags: u32 = if (follow) 0 else posix.AT.SYMLINK_NOFOLLOW;
+    const stat = posix.fstatat(dir.fd, name, flags) catch return;
+    const mtime = getStatMtime(stat);
+    noteEntryMtime(content_mtime, mtime);
+}
+
+fn noteEntryMtime(content_mtime: *i64, mtime: i64) void {
+    if (mtime > content_mtime.*) content_mtime.* = mtime;
+}
+
 /// dev_t は macOS で符号付き (i32)、Linux で符号なし (u64) のため、
 /// 符号付きは i64 へ符号拡張してからビットを保ち、符号なしはそのまま u64 にする。
 fn devToU64(dev: posix.dev_t) u64 {
@@ -68,12 +79,8 @@ fn scanDirRecursive(
     var file_count: u32 = 0;
     var dir_count: u32 = 0;
     var children: std.ArrayList(types.DirEntry) = .{};
-
-    // ディレクトリ自身の mtime を取得する
-    const dir_mtime: i64 = blk: {
-        const raw = posix.fstat(dir.fd) catch break :blk 0;
-        break :blk getStatMtime(raw);
-    };
+    // 配下ファイルの最大 mtime。ディレクトリ inode の mtime は使わない。
+    var content_mtime: i64 = 0;
 
     var iter = dir.iterate();
     while (try iter.next()) |entry| {
@@ -96,6 +103,7 @@ fn scanDirRecursive(
                     .file => {
                         total_size += st.size;
                         file_count += 1;
+                        noteFileMtime(&content_mtime, dir, entry.name, true);
                     },
                     .directory => {
                         // シンボリックリンクを辿ってディレクトリを開く
@@ -131,6 +139,7 @@ fn scanDirRecursive(
                         total_size += child.total_size;
                         file_count += child.file_count;
                         dir_count += child.dir_count;
+                        noteEntryMtime(&content_mtime, child.mtime);
                         try children.append(allocator, child);
                     },
                     else => {},
@@ -168,6 +177,7 @@ fn scanDirRecursive(
                 total_size += child.total_size;
                 file_count += child.file_count;
                 dir_count += child.dir_count;
+                noteEntryMtime(&content_mtime, child.mtime);
                 try children.append(allocator, child);
             },
             .file => {
@@ -179,6 +189,7 @@ fn scanDirRecursive(
                     total_size += if (os_stat.blocks > 0) @as(u64, @intCast(os_stat.blocks)) * 512 else 0;
                 }
                 file_count += 1;
+                noteFileMtime(&content_mtime, dir, entry.name, false);
             },
             else => {},
         }
@@ -194,7 +205,7 @@ fn scanDirRecursive(
         .dir_count = dir_count,
         .children = try children.toOwnedSlice(allocator),
         .depth = depth,
-        .mtime = dir_mtime,
+        .mtime = content_mtime,
     };
 }
 
