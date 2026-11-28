@@ -54,6 +54,8 @@ const help_text =
     \\  Entries removed by --exclude, --only, --min, --max, --older, or --preset
     \\  are left out of totals, file and directory counts, percentage bars, and
     \\  --assert-max. Files directly inside a kept directory still count.
+    \\  Directories matching --exclude are not scanned, so their contents stay
+    \\  out of those totals and out of the newest-file time used by --older.
     \\  --only and the media/logs presets count only matching files. Extensions
     \\  match without regard to ASCII case.
     \\
@@ -137,12 +139,14 @@ pub fn main() !void {
     } else null;
 
     const start_ms = std.time.milliTimestamp();
+    // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     const result = try scanner.scan(allocator, parsed.path, .{
         .follow_symlinks = parsed.follow_links,
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
+        .exclude_patterns = parsed.excludePatterns(),
     });
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
 
@@ -360,6 +364,8 @@ fn directContribution(entry: *const types.DirEntry) DirectContribution {
 
 /// DirEntry ツリーを再帰的にフィルタリングして新しいツリーを返す。
 /// 除外したエントリは合計サイズ・ファイル数・ディレクトリ数に含めない。
+/// --exclude に一致するディレクトリはスキャン時に辿らない。ここでの除外は、
+/// スキャン前の木と、開いたあとで残ったエントリ向けの再集計。
 /// --exclude / --min / --max / --older では、残したディレクトリ直下のファイルは残す。
 /// --only のファイルはスキャン時に絞り込んである。--assert-max と割合バーはこの再集計値を使う。
 fn filterTree(
@@ -854,4 +860,75 @@ test "older judges by the newest file under the directory" {
     // fresh (5) は落ち、stale (3) と nested の recent.txt (4) + ancient (7) が残る。
     try std.testing.expectEqual(@as(u64, 14), filtered.total_size);
     try std.testing.expectEqual(@as(u32, 3), filtered.file_count);
+}
+
+// Issue #91: --preset dev の除外ディレクトリは走査しない。
+// 除外した中の新しいファイルは、--older が使う親の更新時刻に影響しない。
+test "dev preset exclude skips directories during scan" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("node_modules/noaccess");
+    {
+        var nm = try tmp.dir.openDir("node_modules", .{});
+        defer nm.close();
+        try writeTemp(nm, "new.js", "fresh");
+    }
+    {
+        var denied_dir = try tmp.dir.openDir("node_modules/noaccess", .{});
+        defer denied_dir.close();
+        try writeTemp(denied_dir, "hidden.txt", "secret");
+    }
+    var denied_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const denied_path = try tmp.dir.realpath("node_modules/noaccess", &denied_buf);
+    try std.posix.fchmodat(std.posix.AT.FDCWD, denied_path, 0o000, 0);
+    defer std.posix.fchmodat(std.posix.AT.FDCWD, denied_path, 0o755, 0) catch {};
+
+    try tmp.dir.makePath("src");
+    {
+        var src = try tmp.dir.openDir("src", .{});
+        defer src.close();
+        try writeTemp(src, "a.zig", "hello"); // 5
+    }
+    try touchStamp(tmp.dir, "src/a.zig");
+
+    try tmp.dir.makePath(".git");
+    {
+        var git = try tmp.dir.openDir(".git", .{});
+        defer git.close();
+        try writeTemp(git, "config", "x");
+    }
+    try tmp.dir.makePath("build");
+    {
+        var build_dir = try tmp.dir.openDir("build", .{});
+        defer build_dir.close();
+        try writeTemp(build_dir, "out", "yyy");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const alloc = arena_inst.allocator();
+
+    const scanned = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 4,
+        .exclude_patterns = &preset_mod.dev_exclude,
+    });
+    try std.testing.expectEqual(@as(u32, 0), scanned.perm_errors);
+    try std.testing.expectEqual(@as(u32, 0), scanned.skip_errors);
+    try std.testing.expect(childNamed(&scanned.root, "node_modules") == null);
+    try std.testing.expect(childNamed(&scanned.root, ".git") == null);
+    try std.testing.expect(childNamed(&scanned.root, "build") == null);
+
+    const now: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
+    const filtered = try filterTree(alloc, &scanned.root, &preset_mod.dev_exclude, &.{}, null, null, null, now);
+    try std.testing.expectEqual(@as(u64, 5), filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 1), filtered.file_count);
+    try std.testing.expectEqual(@as(u32, 1), filtered.dir_count);
+    try std.testing.expectEqual(@as(usize, 1), filtered.children.len);
+    try std.testing.expectEqualStrings("src", filtered.children[0].nameSlice());
+    try std.testing.expect(filtered.mtime > 0);
+    try std.testing.expect(filtered.mtime < now - 30 * 86400);
 }

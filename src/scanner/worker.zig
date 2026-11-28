@@ -64,6 +64,9 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
+    /// サイズ・件数・配下ファイルの更新時刻は親の合計に含めない。ファイル名は対象外。
+    exclude_patterns: []const []const u8 = &.{},
     /// ハードリンクを (dev, ino) で 1 回だけサイズ計上する共有集合。
     hardlinks: *HardlinkSet,
     /// 辿ったディレクトリシンボリックリンクの (dev, ino)。ループ検出に使う。
@@ -94,6 +97,12 @@ fn directorySelectsAllFiles(ctx: *const WorkerContext, node: *const ScanNode) bo
 
 fn fileMatchesOnly(ctx: *const WorkerContext, name: []const u8) bool {
     return pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, name);
+}
+
+/// ディレクトリ名が --exclude に一致するか。ファイルには適用しない。
+/// filterTree と同じく大文字小文字を区別する。
+fn directoryExcluded(ctx: *const WorkerContext, name: []const u8) bool {
+    return ctx.exclude_patterns.len > 0 and pattern_filter.matchAny(ctx.exclude_patterns, name);
 }
 
 /// プラットフォーム非依存で posix.Stat から mtime (秒) を取得する。
@@ -436,6 +445,8 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
                         accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {
+                        // 除外ディレクトリは開かない。中は走査せず、合計にも入れない。
+                        if (directoryExcluded(ctx, entry.name)) continue;
                         // 親 fd から最終要素だけ辿る。途中のパスは解決し直さない。
                         var child_dir = dir.openDir(entry.name, .{
                             .iterate = true,
@@ -474,6 +485,8 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
                 }
             },
             .directory => {
+                // 除外ディレクトリは開かない。中は走査せず、合計にも入れない。
+                if (directoryExcluded(ctx, entry.name)) continue;
                 const opened = dir.openDir(entry.name, .{
                     .iterate = true,
                     .no_follow = true,
@@ -888,4 +901,73 @@ test "worker: replaced intermediate directory is not followed" {
 
     const secret = try outside_b.openFile("secret", .{});
     secret.close();
+}
+
+test "worker: exclude_patterns does not enqueue matching directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("sub");
+    {
+        var sub = try tmp.dir.openDir("sub", .{});
+        defer sub.close();
+        const f = try sub.createFile("a.txt", .{});
+        defer f.close();
+        try f.writeAll("hello"); // 5
+    }
+    try tmp.dir.makePath("node_modules/noaccess");
+    {
+        var nm = try tmp.dir.openDir("node_modules", .{});
+        defer nm.close();
+        const f = try nm.createFile("b.txt", .{});
+        defer f.close();
+        try f.writeAll("01234567"); // 8
+    }
+    {
+        var denied_dir = try tmp.dir.openDir("node_modules/noaccess", .{});
+        defer denied_dir.close();
+        const f = try denied_dir.createFile("c.txt", .{});
+        defer f.close();
+        try f.writeAll("secret");
+    }
+    var denied_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const denied_path = try tmp.dir.realpath("node_modules/noaccess", &denied_buf);
+    try posix.fchmodat(posix.AT.FDCWD, denied_path, 0o000, 0);
+    defer posix.fchmodat(posix.AT.FDCWD, denied_path, 0o755, 0) catch {};
+
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    const dir_path_copy = try allocator.dupe(u8, dir_path);
+    defer allocator.free(dir_path_copy);
+
+    var root_node = ScanNode{ .name = ".", .path = dir_path_copy };
+    defer freeScanTree(allocator, &root_node);
+
+    const root_stat = try posix.fstat(tmp.dir.fd);
+    const exclude = [_][]const u8{"node_modules"};
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
+    var ctx = testingContext(allocator, &q, root_stat.dev, &hardlinks, &visited);
+    ctx.exclude_patterns = &exclude;
+
+    try enqueueScan(&q, dir_path_copy, &root_node);
+    q.close();
+    workerFn(&ctx);
+
+    // 中の権限エラーは、ディレクトリを開いていれば 1 になる。
+    try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), ctx.skip_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), root_node.dir_count.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), root_node.children.items.len);
+    const sub = root_node.children.items[0];
+    try std.testing.expectEqualStrings("sub", sub.name);
+    try std.testing.expectEqual(@as(u64, 5), sub.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), sub.file_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), root_node.total_size.load(.monotonic));
 }
