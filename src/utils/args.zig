@@ -1,5 +1,6 @@
 const std = @import("std");
 const jobs_limit = @import("jobs");
+const size_fmt = @import("size_fmt");
 
 pub const Preset = enum { dev, media, logs };
 
@@ -257,6 +258,21 @@ fn parseCore(argv: []const []const u8) !Args {
         }
     }
 
+    // --help / --version は他の指定を見ずに表示する。
+    if (!help and !version) {
+        try rejectExclusiveOutputs(&.{
+            .{ .name = "--compare", .selected = compare_path != null },
+            .{ .name = "--save", .selected = save_path != null },
+            .{ .name = "--json", .selected = json },
+            .{ .name = "--csv", .selected = csv },
+            .{ .name = "--interactive", .selected = interactive },
+            .{ .name = "--flat", .selected = flat },
+        });
+        if (min_size_str) |s| try requireSize(s);
+        if (max_size_str) |s| try requireSize(s);
+        if (assert_max_str) |s| try requireSize(s);
+    }
+
     return Args{
         .path = path,
         .depth = depth,
@@ -332,6 +348,51 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
 /// テスト用: argv スライスを直接渡してパースする（アロケーションなし）。
 pub fn parseSlice(argv: []const []const u8) !Args {
     return parseCore(argv);
+}
+
+/// 同時に指定できない出力。先に書かれた分岐だけが実行され、残りは捨てられていた。
+const ExclusiveOutput = struct {
+    name: []const u8,
+    selected: bool,
+};
+
+fn rejectExclusiveOutputs(choices: []const ExclusiveOutput) !void {
+    var chosen: [6][]const u8 = undefined;
+    var count: usize = 0;
+    for (choices) |choice| {
+        if (!choice.selected) continue;
+        chosen[count] = choice.name;
+        count += 1;
+    }
+    if (count < 2) return;
+
+    std.debug.print("error: {s}", .{chosen[0]});
+    for (chosen[1..count], 0..) |name, index| {
+        const last = index + 2 == count;
+        if (count == 2 or last) {
+            std.debug.print(" and {s}", .{name});
+        } else {
+            std.debug.print(", {s}", .{name});
+        }
+    }
+    std.debug.print(" cannot be used together\n", .{});
+    return error.InvalidArgument;
+}
+
+fn requireSize(value: []const u8) !void {
+    _ = size_fmt.parse(value) catch {
+        std.debug.print("error: invalid size value '{s}'\n", .{value});
+        return error.InvalidArgument;
+    };
+}
+
+/// `--compare` のファイルを走査前に開く。絶対パスと相対パスの両方を受け付ける。
+pub fn ensureCompareFile(path: []const u8) !void {
+    const file = if (std.fs.path.isAbsolute(path))
+        try std.fs.openFileAbsolute(path, .{})
+    else
+        try std.fs.cwd().openFile(path, .{});
+    file.close();
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -596,4 +657,90 @@ test "parse -i sets interactive flag" {
 test "parse --interactive sets interactive flag" {
     const parsed = try parseSlice(&.{"--interactive"});
     try std.testing.expect(parsed.interactive);
+}
+
+fn expectOutputConflict(argv: []const []const u8) !void {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(argv));
+}
+
+// Issue #100: 同時に使えない出力は、後から書いた方を黙って捨てずに拒否する。
+test "exclusive output options are rejected" {
+    try expectOutputConflict(&.{ "--json", "--csv" });
+    try expectOutputConflict(&.{ "--csv", "--json" });
+    try expectOutputConflict(&.{ "--json", "--flat" });
+    try expectOutputConflict(&.{ "--csv", "--flat" });
+    try expectOutputConflict(&.{ "--json", "-i" });
+    try expectOutputConflict(&.{ "--csv", "--interactive" });
+    try expectOutputConflict(&.{ "--flat", "-i" });
+    try expectOutputConflict(&.{ "--flat", "--interactive" });
+    try expectOutputConflict(&.{ "--save", "a.json", "--json" });
+    try expectOutputConflict(&.{ "--save", "a.json", "--csv" });
+    try expectOutputConflict(&.{ "--save", "a.json", "--compare", "b.json" });
+    try expectOutputConflict(&.{ "--save", "a.json", "--flat" });
+    try expectOutputConflict(&.{ "--save", "a.json", "-i" });
+    try expectOutputConflict(&.{ "--compare", "a.json", "--json" });
+    try expectOutputConflict(&.{ "--compare", "a.json", "--csv" });
+    try expectOutputConflict(&.{ "--compare", "a.json", "--flat" });
+    try expectOutputConflict(&.{ "--compare", "a.json", "--interactive" });
+    try expectOutputConflict(&.{ "--json", "--csv", "--flat" });
+}
+
+// Issue #100: --assert-max は出力オプションと併用できる。
+test "assert-max combines with one output option" {
+    const json = try parseSlice(&.{ "--assert-max", "1TB", "--json" });
+    try std.testing.expectEqualStrings("1TB", json.assert_max_str.?);
+    try std.testing.expect(json.json);
+    try std.testing.expect(!json.csv);
+
+    const flat = try parseSlice(&.{ "--assert-max", "500MB", "--flat" });
+    try std.testing.expect(flat.flat);
+    try std.testing.expectEqualStrings("500MB", flat.assert_max_str.?);
+
+    const compared = try parseSlice(&.{ "--assert-max", "1KB", "--compare", "snap.json" });
+    try std.testing.expectEqualStrings("snap.json", compared.compare_path.?);
+    try std.testing.expectEqualStrings("1KB", compared.assert_max_str.?);
+
+    const saved = try parseSlice(&.{ "--save", "out.json", "--assert-max", "2KB" });
+    try std.testing.expectEqualStrings("out.json", saved.save_path.?);
+
+    const interactive = try parseSlice(&.{ "--assert-max", "1KB", "-i" });
+    try std.testing.expect(interactive.interactive);
+    try std.testing.expect(interactive.assert_max_str != null);
+}
+
+// Issue #100: サイズ文字列はスキャン前、つまり解析の時点で不正なら拒否する。
+test "invalid size options are rejected while parsing" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--assert-max", "foo", "." }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--min", "foo" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--max", "nope" }));
+}
+
+test "help and version do not reject other options" {
+    const help = try parseSlice(&.{ "--help", "--json", "--csv", "--assert-max", "foo" });
+    try std.testing.expect(help.help);
+    const version = try parseSlice(&.{ "-V", "--flat", "-i" });
+    try std.testing.expect(version.version);
+}
+
+test "compare file is opened before the scan" {
+    var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const missing = blk: {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        break :blk try tmp.dir.realpath(".", &missing_buf);
+    };
+    try std.testing.expectError(error.FileNotFound, ensureCompareFile(missing));
+
+    var live = std.testing.tmpDir(.{});
+    defer live.cleanup();
+    try live.dir.writeFile(.{ .sub_path = "snap.json", .data = "{}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try live.dir.realpath("snap.json", &buf);
+    try ensureCompareFile(path);
+
+    const relative_name = "sz-issue-100-compare.json";
+    const created = try std.fs.cwd().createFile(relative_name, .{ .truncate = true });
+    created.close();
+    defer std.fs.cwd().deleteFile(relative_name) catch {};
+    try ensureCompareFile(relative_name);
 }

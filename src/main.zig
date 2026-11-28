@@ -60,6 +60,9 @@ const help_text =
     \\  -h, --help             Show this help message
     \\  -V, --version          Show version
     \\
+    \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
+    \\  --assert-max may be combined with one of those outputs.
+    \\
     \\FILTERS:
     \\  Entries removed by --exclude, --only, --min, --max, --older, or --preset
     \\  are left out of totals, file and directory counts, percentage bars, and
@@ -167,6 +170,14 @@ fn run() !void {
         std.process.exit(1);
     }
 
+    // --compare のファイルは走査が終わってからではなく、ここで開けることを確認する。
+    if (parsed.compare_path) |cp| {
+        args_mod.ensureCompareFile(cp) catch |err| {
+            reportLabeled("sz: failed to load snapshot '", cp, err);
+            std.process.exit(1);
+        };
+    }
+
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     const result = scanner.scan(allocator, parsed.path, .{
@@ -240,8 +251,12 @@ fn run() !void {
             });
             std.process.exit(1);
         }
-        exitIfScanIncomplete(result);
-        return;
+        // 上限だけの指定は、成功してもツリーを出さない。
+        // 他の出力が一緒にあるときは、上限以内ならその出力へ進む。
+        if (!hasOutputBesidesAssert(&parsed)) {
+            exitIfScanIncomplete(result);
+            return;
+        }
     }
 
     // --compare: スナップショットと比較表示
@@ -344,14 +359,18 @@ fn scanIsIncomplete(result: types.ScanResult) bool {
     return result.perm_errors > 0 or result.skip_errors > 0;
 }
 
-/// `--json` など TUI より前に終了する出力では、端末がなくても `-i` を要求しない。
+/// `-i` は他の出力と同時に指定できない。併用できる `--assert-max` があっても TUI は起動する。
 fn launchesTui(parsed: *const args_mod.Args) bool {
-    if (!parsed.interactive) return false;
-    if (parsed.assert_max_str != null) return false;
-    if (parsed.compare_path != null) return false;
-    if (parsed.save_path != null) return false;
-    if (parsed.json or parsed.csv) return false;
-    return true;
+    return parsed.interactive;
+}
+
+fn hasOutputBesidesAssert(parsed: *const args_mod.Args) bool {
+    return parsed.compare_path != null or
+        parsed.save_path != null or
+        parsed.json or
+        parsed.csv or
+        parsed.interactive or
+        parsed.flat;
 }
 
 fn exitIfScanIncomplete(result: types.ScanResult) void {
