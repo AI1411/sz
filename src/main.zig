@@ -436,6 +436,8 @@ fn filterTree(
         .children = try filtered.toOwnedSlice(allocator),
         .depth = entry.depth,
         .mtime = entry.mtime,
+        .dev = entry.dev,
+        .ino = entry.ino,
     };
 }
 

@@ -29,9 +29,9 @@ pub const ScanNode = struct {
     /// 直下ファイルの最大更新時刻 (Unix エポック秒)。0 は未取得。
     /// 子孫を含めた最大値は DirEntry へ変換するときに集計する。
     mtime: i64 = 0,
-    /// ディレクトリへのシンボリックリンクとして到達したノード。
-    /// 開くときはリンク先を辿る（no_follow だと最後の要素がリンクのため開けない）。
-    via_symlink: bool = false,
+    /// この fd の dev / ino。パスを開き直さずに残す。
+    dev: u64 = 0,
+    ino: u64 = 0,
 
     pub fn addSize(self: *ScanNode, size: u64) void {
         _ = self.total_size.fetchAdd(size, .monotonic);
@@ -93,11 +93,6 @@ fn fileMatchesOnly(ctx: *const WorkerContext, name: []const u8) bool {
     return pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, name);
 }
 
-fn getDeviceId(dir: std.fs.Dir) !posix.dev_t {
-    const stat = try posix.fstat(dir.fd);
-    return stat.dev;
-}
-
 /// プラットフォーム非依存で posix.Stat から mtime (秒) を取得する。
 fn getStatMtime(stat: posix.Stat) i64 {
     // Linux: stat.mtim (timespec フィールド名は x86_64=tv_sec / aarch64=sec)
@@ -136,9 +131,19 @@ fn devToU64(dev: posix.dev_t) u64 {
 
 const InodeKey = u128;
 
+fn inoToU64(ino: posix.ino_t) u64 {
+    return switch (@typeInfo(posix.ino_t)) {
+        .int => |info| switch (info.signedness) {
+            .signed => @bitCast(@as(i64, ino)),
+            .unsigned => @intCast(ino),
+        },
+        else => @compileError("posix.ino_t is not an integer"),
+    };
+}
+
 fn inodeKey(dev: posix.dev_t, ino: posix.ino_t) InodeKey {
     const dev64: u64 = devToU64(dev);
-    const ino64: u64 = @intCast(ino);
+    const ino64: u64 = inoToU64(ino);
     return (@as(u128, dev64) << 64) | @as(u128, ino64);
 }
 
@@ -289,24 +294,71 @@ pub fn workerFn(ctx: *WorkerContext) void {
     }
 }
 
+fn closeOwned(dir: std.fs.Dir) void {
+    var owned = dir;
+    owned.close();
+}
+
+/// 子ディレクトリをツリーに足す。opened があるときはその fd をキューへ渡す。
+/// パス文字列では開き直さない。失敗時に opened を閉じる。
+fn adoptChild(
+    ctx: *WorkerContext,
+    parent: *ScanNode,
+    parent_path: []const u8,
+    name: []const u8,
+    child_dir: ?std.fs.Dir,
+) !void {
+    const child_name = ctx.allocator.dupe(u8, name) catch |err| {
+        if (child_dir) |opened| closeOwned(opened);
+        return err;
+    };
+    const child_path = std.fs.path.join(ctx.allocator, &.{ parent_path, name }) catch |err| {
+        ctx.allocator.free(child_name);
+        if (child_dir) |opened| closeOwned(opened);
+        return err;
+    };
+    const child_node = ctx.allocator.create(ScanNode) catch |err| {
+        ctx.allocator.free(child_path);
+        ctx.allocator.free(child_name);
+        if (child_dir) |opened| closeOwned(opened);
+        return err;
+    };
+    child_node.* = .{
+        .name = child_name,
+        .path = child_path,
+        .parent = parent,
+    };
+    parent.addChild(ctx.allocator, child_node) catch |err| {
+        ctx.allocator.destroy(child_node);
+        ctx.allocator.free(child_path);
+        ctx.allocator.free(child_name);
+        if (child_dir) |opened| closeOwned(opened);
+        return err;
+    };
+    parent.addDir();
+    _ = parent.remaining_children.fetchAdd(1, .monotonic);
+    if (child_dir) |opened| {
+        ctx.queue.enqueue(.{ .path = child_path, .context = child_node, .dir = opened }) catch |err| {
+            closeOwned(opened);
+            return err;
+        };
+    }
+}
+
 fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
+    // キューに載った fd を使う。絶対パスの開き直しは、途中の要素が
+    // リンクに差し替わるとツリーの外を読んでしまう。
+    var dir = item.dir orelse return error.FileNotFound;
+    defer dir.close();
     const node: *ScanNode = @ptrCast(@alignCast(item.context orelse return));
 
-    var dir = std.fs.openDirAbsolute(item.path, .{
-        .iterate = true,
-        // リンク由来のパスは末尾がシンボリックリンクなので、辿らないと開けない。
-        .no_follow = !node.via_symlink,
-    }) catch |err| {
+    const dir_stat = posix.fstat(dir.fd) catch |err| {
         recordScanError(ctx, item.path, null, err);
         return;
     };
-    defer dir.close();
-
-    const dir_dev = getDeviceId(dir) catch |err| {
-        recordScanError(ctx, item.path, null, err);
-        return;
-    };
-    if (!ctx.cross_mount and dir_dev != ctx.root_dev) return;
+    node.dev = devToU64(dir_stat.dev);
+    node.ino = inoToU64(dir_stat.ino);
+    if (!ctx.cross_mount and dir_stat.dev != ctx.root_dev) return;
 
     // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
     const count_all_files = directorySelectsAllFiles(ctx, node);
@@ -343,17 +395,30 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                         accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {
-                        // リンク先の (dev, ino)。flags=0 はシンボリックリンクを辿る。
-                        const target = posix.fstatat(dir.fd, entry.name, 0) catch |err| {
+                        // 親 fd から最終要素だけ辿る。途中のパスは解決し直さない。
+                        var child_dir = dir.openDir(entry.name, .{
+                            .iterate = true,
+                            .no_follow = false,
+                        }) catch |err| {
                             recordScanError(ctx, item.path, entry.name, err);
                             continue;
                         };
-                        if (!ctx.cross_mount and target.dev != ctx.root_dev) continue;
+                        const target = posix.fstat(child_dir.fd) catch |err| {
+                            child_dir.close();
+                            recordScanError(ctx, item.path, entry.name, err);
+                            continue;
+                        };
+                        if (!ctx.cross_mount and target.dev != ctx.root_dev) {
+                            child_dir.close();
+                            continue;
+                        }
                         const first_visit = ctx.visited.claim(target.dev, target.ino) catch |err| {
+                            child_dir.close();
                             recordScanError(ctx, item.path, entry.name, err);
                             continue;
                         };
                         if (!first_visit) {
+                            child_dir.close();
                             var warn_buf: [std.fs.max_path_bytes * 2 + 80]u8 = undefined;
                             const warn_msg = formatLoopWarning(&warn_buf, item.path, entry.name) catch
                                 "sz: warning: symlink loop detected\n";
@@ -362,37 +427,21 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                             std.fs.File.stderr().writeAll(warn_msg) catch {};
                             continue;
                         }
-
-                        const child_name = try ctx.allocator.dupe(u8, entry.name);
-                        const child_path = try std.fs.path.join(ctx.allocator, &.{ item.path, entry.name });
-                        const child_node = try ctx.allocator.create(ScanNode);
-                        child_node.* = .{
-                            .name = child_name,
-                            .path = child_path,
-                            .parent = node,
-                            .via_symlink = true,
-                        };
-                        try node.addChild(ctx.allocator, child_node);
-                        node.addDir();
-                        _ = node.remaining_children.fetchAdd(1, .monotonic);
-                        try ctx.queue.enqueue(.{ .path = child_path, .context = child_node });
+                        try adoptChild(ctx, node, item.path, entry.name, child_dir);
                     },
                     else => {},
                 }
             },
             .directory => {
-                const child_name = try ctx.allocator.dupe(u8, entry.name);
-                const child_path = try std.fs.path.join(ctx.allocator, &.{ item.path, entry.name });
-                const child_node = try ctx.allocator.create(ScanNode);
-                child_node.* = .{
-                    .name = child_name,
-                    .path = child_path,
-                    .parent = node,
+                const opened = dir.openDir(entry.name, .{
+                    .iterate = true,
+                    .no_follow = true,
+                }) catch |err| {
+                    recordScanError(ctx, item.path, entry.name, err);
+                    try adoptChild(ctx, node, item.path, entry.name, null);
+                    continue;
                 };
-                try node.addChild(ctx.allocator, child_node);
-                node.addDir();
-                _ = node.remaining_children.fetchAdd(1, .monotonic);
-                try ctx.queue.enqueue(.{ .path = child_path, .context = child_node });
+                try adoptChild(ctx, node, item.path, entry.name, opened);
             },
             else => {},
         }
@@ -400,6 +449,22 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
+
+fn enqueueScan(q: *queue_mod.WorkQueue, path: []const u8, node: *ScanNode) !void {
+    var dir = try std.fs.openDirAbsolute(path, .{ .iterate = true, .no_follow = true });
+    errdefer dir.close();
+    try q.enqueue(.{ .path = path, .context = node, .dir = dir });
+}
+
+fn freeScanTree(allocator: std.mem.Allocator, node: *ScanNode) void {
+    for (node.children.items) |child| {
+        freeScanTree(allocator, child);
+        allocator.free(child.path);
+        allocator.free(child.name);
+        allocator.destroy(child);
+    }
+    node.children.deinit(allocator);
+}
 
 test "worker: only_patterns skips other files and ignores extension case" {
     var tmp = std.testing.tmpDir(.{});
@@ -450,7 +515,7 @@ test "worker: only_patterns skips other files and ignores extension case" {
         .visited = &visited,
     };
 
-    try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
+    try enqueueScan(&q, dir_path_copy, &root_node);
     q.close();
     workerFn(&ctx);
 
@@ -501,7 +566,7 @@ test "worker: file sizes are accumulated atomically" {
         .visited = &visited,
     };
 
-    try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
+    try enqueueScan(&q, dir_path_copy, &root_node);
     q.close();
 
     // ワーカーを同期実行
@@ -544,7 +609,7 @@ test "worker: subdirs are enqueued" {
         .visited = &visited,
     };
 
-    try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
+    try enqueueScan(&q, dir_path_copy, &root_node);
     q.close();
 
     workerFn(&ctx);
@@ -664,6 +729,7 @@ test "worker: file stat failure is a skip, not a zero-size success" {
 test "worker: non-permission open failure increments skip_errors" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.symLink("/no/such/dir", "missing-dir", .{ .is_directory = true });
 
     const allocator = std.testing.allocator;
     var q = queue_mod.WorkQueue.init(allocator);
@@ -675,17 +741,109 @@ test "worker: non-permission open failure increments skip_errors" {
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = try tmp.dir.realpath(".", &path_buf);
-    const missing_path = try std.fs.path.join(allocator, &.{ dir_path, "missing-dir" });
-    defer allocator.free(missing_path);
+    const dir_path_copy = try allocator.dupe(u8, dir_path);
+    defer allocator.free(dir_path_copy);
 
-    var node = ScanNode{ .name = "missing-dir", .path = missing_path };
+    var node = ScanNode{ .name = ".", .path = dir_path_copy };
+    defer freeScanTree(allocator, &node);
     const root_stat = try posix.fstat(tmp.dir.fd);
     var ctx = testingContext(allocator, &q, root_stat.dev, &hardlinks, &visited);
+    ctx.follow_symlinks = true;
 
-    try q.enqueue(.{ .path = missing_path, .context = &node });
+    try enqueueScan(&q, dir_path_copy, &node);
     q.close();
     workerFn(&ctx);
 
     try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 1), ctx.skip_errors.load(.monotonic));
+}
+
+test "worker: replaced intermediate directory is not followed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("tree/a/b");
+    try tmp.dir.makePath("outside/b");
+    {
+        var inside = try tmp.dir.openDir("tree/a/b", .{});
+        defer inside.close();
+        const f = try inside.createFile("inside", .{});
+        defer f.close();
+        try f.writeAll("keep"); // 4 bytes
+    }
+    {
+        var secret_dir = try tmp.dir.openDir("outside/b", .{});
+        defer secret_dir.close();
+        const f = try secret_dir.createFile("secret", .{});
+        defer f.close();
+        try f.writeAll("SECRET!"); // 7 bytes
+    }
+
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+    defer {
+        q.close();
+        while (q.dequeue()) |item| {
+            if (item.dir) |opened| closeOwned(opened);
+            q.finishWorker();
+        }
+    }
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tree_path = try tmp.dir.realpath("tree", &path_buf);
+    const tree_path_copy = try allocator.dupe(u8, tree_path);
+    defer allocator.free(tree_path_copy);
+
+    var root_node = ScanNode{ .name = "tree", .path = tree_path_copy };
+    defer freeScanTree(allocator, &root_node);
+    var tree_fd = try tmp.dir.openDir("tree", .{});
+    defer tree_fd.close();
+    const root_stat = try posix.fstat(tree_fd.fd);
+    var ctx = testingContext(allocator, &q, root_stat.dev, &hardlinks, &visited);
+
+    try enqueueScan(&q, tree_path_copy, &root_node);
+    const root_item = q.dequeue() orelse return error.TestUnexpectedResult;
+    defer q.finishWorker();
+    try processDir(&ctx, root_item);
+
+    const a_item = q.dequeue() orelse return error.TestUnexpectedResult;
+    defer q.finishWorker();
+    try processDir(&ctx, a_item);
+
+    // b を開いたあとで、途中の a をツリー外へのリンクに差し替える。
+    try posix.renameat(tree_fd.fd, "a", tree_fd.fd, "a.saved");
+    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside = try tmp.dir.realpath("outside", &outside_buf);
+    try tree_fd.symLink(outside, "a", .{ .is_directory = true });
+
+    const b_item = q.dequeue() orelse return error.TestUnexpectedResult;
+    defer q.finishWorker();
+    try processDir(&ctx, b_item);
+
+    try std.testing.expectEqual(@as(usize, 1), root_node.children.items.len);
+    const a_node = root_node.children.items[0];
+    try std.testing.expectEqualStrings("a", a_node.name);
+    try std.testing.expectEqual(@as(usize, 1), a_node.children.items.len);
+    const b_node = a_node.children.items[0];
+    try std.testing.expectEqualStrings("b", b_node.name);
+    try std.testing.expectEqual(@as(u64, 4), b_node.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), b_node.file_count.load(.monotonic));
+
+    var saved = try tmp.dir.openDir("tree/a.saved/b", .{});
+    defer saved.close();
+    const saved_st = try posix.fstat(saved.fd);
+    var outside_b = try tmp.dir.openDir("outside/b", .{});
+    defer outside_b.close();
+    const outside_st = try posix.fstat(outside_b.fd);
+    try std.testing.expectEqual(devToU64(saved_st.dev), b_node.dev);
+    try std.testing.expectEqual(inoToU64(saved_st.ino), b_node.ino);
+    try std.testing.expect(b_node.ino != inoToU64(outside_st.ino));
+
+    const secret = try outside_b.openFile("secret", .{});
+    secret.close();
 }

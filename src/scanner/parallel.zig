@@ -86,6 +86,8 @@ fn buildDirEntry(
         .children = try children_list.toOwnedSlice(allocator),
         .depth = depth_u8,
         .mtime = content_mtime,
+        .dev = node.dev,
+        .ino = node.ino,
     };
 }
 
@@ -113,8 +115,10 @@ pub fn scan(
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const real_path = try std.fs.cwd().realpath(path, &real_buf);
 
+    // ルートだけ一度開く。子は親 fd から openat し、パス文字列では開き直さない。
     var root_dir = try std.fs.openDirAbsolute(real_path, .{ .iterate = true, .no_follow = true });
-    defer root_dir.close();
+    var root_handed_off = false;
+    defer if (!root_handed_off) root_dir.close();
 
     const root_stat = try posix.fstat(root_dir.fd);
     const basename = std.fs.path.basename(real_path);
@@ -134,7 +138,8 @@ pub fn scan(
     // WorkQueue を初期化してルートをエンキュー
     var q = queue_mod.WorkQueue.init(shared_allocator);
     defer q.deinit();
-    try q.enqueue(.{ .path = root_path, .context = root_node });
+    try q.enqueue(.{ .path = root_path, .context = root_node, .dir = root_dir });
+    root_handed_off = true;
 
     // ハードリンクはワーカー間で 1 つの集合を共有し、inode ごとにサイズを 1 回だけ足す。
     var hardlinks = worker_mod.HardlinkSet.init(shared_allocator);
@@ -238,6 +243,14 @@ test "scan: recursive scan and size aggregation" {
     try std.testing.expectEqualStrings("subdir", result.root.children[0].nameSlice());
     try std.testing.expectEqual(@as(u8, 1), result.root.children[0].depth);
     try std.testing.expectEqual(@as(u64, 7), result.root.children[0].total_size);
+
+    const root_st = try posix.fstat(tmp.dir.fd);
+    try std.testing.expectEqual(types.devToU64(root_st.dev), result.root.dev);
+    try std.testing.expectEqual(types.inoToU64(root_st.ino), result.root.ino);
+    var sub_dir = try tmp.dir.openDir("subdir", .{});
+    defer sub_dir.close();
+    const sub_st = try posix.fstat(sub_dir.fd);
+    try std.testing.expectEqual(types.inoToU64(sub_st.ino), result.root.children[0].ino);
 }
 
 test "scan: children are sorted by total_size descending" {
@@ -574,7 +587,7 @@ test "scan: hard links are counted once" {
     try std.testing.expectEqual(once, usage.root.total_size);
 }
 
-test "scan: path past the open limit is a skip, not a successful scan" {
+test "scan: path past PATH_MAX is opened from the parent directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -587,8 +600,7 @@ test "scan: path past the open limit is a skip, not a successful scan" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_path = try tmp.dir.realpath(".", &path_buf);
 
-    // ディレクトリ fd 経由なら絶対パスが PATH_MAX を超えても作成できる。
-    // スキャナーは絶対パスで開くので、その階層は読めずに不完全になる。
+    // ディレクトリ fd から openat するので、絶対パスが PATH_MAX を超えてもその階層を開く。
     const component = "d" ** 200;
     var logical: usize = root_path.len;
     var current: std.fs.Dir = tmp.dir;
@@ -617,7 +629,7 @@ test "scan: path past the open limit is a skip, not a successful scan" {
     defer arena.deinit();
 
     const result = try scan(arena.allocator(), root_path, .{ .apparent = true, .jobs = 1 });
-    try std.testing.expect(result.skip_errors > 0);
+    try std.testing.expectEqual(@as(u32, 0), result.skip_errors);
     try std.testing.expectEqual(@as(u32, 0), result.perm_errors);
     try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
     try std.testing.expectEqual(@as(u64, 2), result.root.total_size);
