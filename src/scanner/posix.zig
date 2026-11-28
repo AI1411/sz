@@ -199,6 +199,7 @@ fn scanDirRecursive(
     }
 
     const name_copy = try allocator.dupe(u8, name);
+    const ident = posix.fstat(dir.fd) catch null;
 
     return types.DirEntry{
         .name = name_copy.ptr,
@@ -209,6 +210,8 @@ fn scanDirRecursive(
         .children = try children.toOwnedSlice(allocator),
         .depth = depth,
         .mtime = content_mtime,
+        .dev = if (ident) |st| types.devToU64(st.dev) else 0,
+        .ino = if (ident) |st| types.inoToU64(st.ino) else 0,
     };
 }
 

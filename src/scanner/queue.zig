@@ -6,10 +6,13 @@ const std = @import("std");
 
 /// ディレクトリパスを格納するワークアイテム。
 pub const WorkItem = struct {
-    /// スキャン対象ディレクトリのフルパス (arena allocator 上の文字列)
+    /// 警告表示用のパス。開き直しには使わない。
     path: []const u8,
     /// ユーザー定義コンテキスト (worker.zig では *ScanNode にキャストする)
     context: ?*anyopaque = null,
+    /// 親 fd から openat 済みのディレクトリ。処理側が close する。
+    /// 未設定のとき、パス文字列では開き直さない。
+    dir: ?std.fs.Dir = null,
 };
 
 /// スレッドセーフ MPMC ワークキュー。

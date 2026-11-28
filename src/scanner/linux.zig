@@ -44,6 +44,11 @@ fn getDeviceId(fd: std.posix.fd_t) !posix.dev_t {
     return stat.dev;
 }
 
+fn directoryIdentity(dir: std.fs.Dir) struct { dev: u64, ino: u64 } {
+    const st = posix.fstat(dir.fd) catch return .{ .dev = 0, .ino = 0 };
+    return .{ .dev = devToU64(st.dev), .ino = @as(u64, @intCast(st.ino)) };
+}
+
 // ─── Linux getdents64 実装 (Linux のみコンパイル) ────────────────────────────
 
 /// Linux 専用の型と関数をまとめた名前空間。
@@ -219,6 +224,7 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         }.desc);
 
         const name_copy = try allocator.dupe(u8, name);
+        const ident = directoryIdentity(dir);
         return types.DirEntry{
             .name = name_copy.ptr,
             .name_len = @intCast(name_copy.len),
@@ -227,6 +233,8 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             .dir_count = dir_count,
             .children = try children.toOwnedSlice(allocator),
             .depth = depth,
+            .dev = ident.dev,
+            .ino = ident.ino,
         };
     }
 
@@ -437,6 +445,7 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
         }.desc);
 
         const name_copy = try allocator.dupe(u8, name);
+        const ident = directoryIdentity(dir);
         return types.DirEntry{
             .name = name_copy.ptr,
             .name_len = @intCast(name_copy.len),
@@ -445,6 +454,8 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
             .dir_count = dir_count,
             .children = try children.toOwnedSlice(allocator),
             .depth = depth,
+            .dev = ident.dev,
+            .ino = ident.ino,
         };
     }
 
@@ -585,6 +596,7 @@ fn scanDirPosix(
     }.desc);
 
     const name_copy = try allocator.dupe(u8, name);
+    const ident = directoryIdentity(dir);
     return types.DirEntry{
         .name = name_copy.ptr,
         .name_len = @intCast(name_copy.len),
@@ -593,6 +605,8 @@ fn scanDirPosix(
         .dir_count = dir_count,
         .children = try children.toOwnedSlice(allocator),
         .depth = depth,
+        .dev = ident.dev,
+        .ino = ident.ino,
     };
 }
 

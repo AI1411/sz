@@ -380,21 +380,79 @@ const State = struct {
         return fbs.getWritten();
     }
 
+    /// ルートから対象までの DirEntry。root_stack のあと、展開中の祖先、最後が対象。
+    fn deleteChain(
+        self: *const State,
+        list: []const Item,
+        index: usize,
+        buf: *[256]*const types.DirEntry,
+    ) ![]const *const types.DirEntry {
+        var n: usize = 0;
+        for (self.root_stack.items) |entry| {
+            if (n >= buf.len) return error.NameTooLong;
+            buf[n] = entry;
+            n += 1;
+        }
+        var climb: [256]usize = undefined;
+        var climb_len: usize = 0;
+        var cursor: ?usize = index;
+        while (cursor) |i| {
+            if (climb_len >= climb.len) return error.NameTooLong;
+            climb[climb_len] = i;
+            climb_len += 1;
+            cursor = list[i].parent_index;
+        }
+        while (climb_len > 0) {
+            climb_len -= 1;
+            if (n >= buf.len) return error.NameTooLong;
+            buf[n] = list[climb[climb_len]].entry;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
     /// 選択中アイテムをファイルシステムから削除する。
     /// 失敗した項目は一覧に残し、フッタ用のエラーを残して false を返す。
     /// 成功時は削除済みにし、親とルートのサイズ・件数を減算して true を返す。
     fn deleteItem(self: *State, list: []const Item, index: usize) !bool {
         var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const full_path = try self.buildDeletePath(list, index, &full_path_buf);
-        const kind = classifyAbsolute(full_path) catch |err| {
+
+        var chain_buf: [256]*const types.DirEntry = undefined;
+        const chain = self.deleteChain(list, index, &chain_buf) catch |err| {
             self.setDeleteError(err, full_path);
             return false;
         };
-        const delete_result = switch (kind) {
-            .dir => std.fs.deleteTreeAbsolute(full_path),
-            .file => std.fs.deleteFileAbsolute(full_path),
+        if (chain.len < 2) {
+            self.setDeleteError(error.FileNotFound, full_path);
+            return false;
+        }
+
+        // スキャン時の dev/ino と、ルート fd から openat で辿った実体が一致するときだけ消す。
+        var current = openScanRoot(self.scan_base_path, chain[0]) catch |err| {
+            self.setDeleteError(err, full_path);
+            return false;
         };
-        delete_result catch |err| {
+        defer current.close();
+
+        var i: usize = 1;
+        while (i + 1 < chain.len) : (i += 1) {
+            const next = current.openDir(chain[i].nameSlice(), .{
+                .iterate = true,
+                .no_follow = true,
+            }) catch |err| {
+                self.setDeleteError(err, full_path);
+                return false;
+            };
+            current.close();
+            current = next;
+            expectIdentity(current, chain[i]) catch |err| {
+                self.setDeleteError(err, full_path);
+                return false;
+            };
+        }
+
+        const kind = deleteVerified(self.allocator, current, chain[chain.len - 1]) catch |err| {
             self.setDeleteError(err, full_path);
             return false;
         };
@@ -440,18 +498,64 @@ const SizeCounts = struct {
     dirs: u32,
 };
 
-/// 削除前に lstat 相当で実体の種別を確認する。シンボリックリンクは辿らない。
-fn classifyAbsolute(path: []const u8) !EntryKind {
-    const parent_path = std.fs.path.dirname(path) orelse return error.FileNotFound;
-    const name = std.fs.path.basename(path);
-    if (name.len == 0) return error.FileNotFound;
+fn expectIdentity(dir: std.fs.Dir, entry: *const types.DirEntry) !void {
+    const st = try posix.fstat(dir.fd);
+    if (types.devToU64(st.dev) != entry.dev or types.inoToU64(st.ino) != entry.ino) {
+        return error.NotSameFile;
+    }
+}
 
-    var parent = try std.fs.openDirAbsolute(parent_path, .{});
-    defer parent.close();
+fn openScanRoot(path: []const u8, expected: *const types.DirEntry) !std.fs.Dir {
+    var dir = try std.fs.openDirAbsolute(path, .{ .iterate = true, .no_follow = true });
+    errdefer dir.close();
+    try expectIdentity(dir, expected);
+    return dir;
+}
+
+/// 親 fd から対象を openat し、スキャン時と同じ実体なら中身ごと消す。
+/// シンボリックリンクは辿らない。
+fn deleteVerified(allocator: std.mem.Allocator, parent: std.fs.Dir, entry: *const types.DirEntry) !EntryKind {
+    const name = entry.nameSlice();
+    var child = try parent.openDir(name, .{ .iterate = true, .no_follow = true });
+    defer child.close();
+    try expectIdentity(child, entry);
+    try removeDirContents(allocator, child);
+
+    const now = try posix.fstatat(parent.fd, name, posix.AT.SYMLINK_NOFOLLOW);
+    if (types.devToU64(now.dev) != entry.dev or types.inoToU64(now.ino) != entry.ino) {
+        return error.NotSameFile;
+    }
+    try posix.unlinkat(parent.fd, name, posix.AT.REMOVEDIR);
+    return .dir;
+}
+
+fn removeDirContents(allocator: std.mem.Allocator, dir: std.fs.Dir) anyerror!void {
+    var names: std.ArrayList([]u8) = .{};
+    defer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        try names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    for (names.items) |name| {
+        try removeOne(allocator, dir, name);
+    }
+}
+
+fn removeOne(allocator: std.mem.Allocator, parent: std.fs.Dir, name: []const u8) anyerror!void {
     const st = try posix.fstatat(parent.fd, name, posix.AT.SYMLINK_NOFOLLOW);
-    if (posix.S.ISDIR(st.mode)) return .dir;
-    if (posix.S.ISREG(st.mode) or posix.S.ISLNK(st.mode)) return .file;
-    return error.UnsupportedDelete;
+    if (!posix.S.ISLNK(st.mode) and posix.S.ISDIR(st.mode)) {
+        var child = try parent.openDir(name, .{ .iterate = true, .no_follow = true });
+        defer child.close();
+        try removeDirContents(allocator, child);
+        try posix.unlinkat(parent.fd, name, posix.AT.REMOVEDIR);
+        return;
+    }
+    try posix.unlinkat(parent.fd, name, 0);
 }
 
 fn subtractCounts(entry: *const types.DirEntry, delta: SizeCounts) void {
@@ -784,6 +888,18 @@ fn makeEntry(name: []const u8, total_size: u64, children: []types.DirEntry) type
     };
 }
 
+/// 開いているディレクトリの dev/ino をエントリへ書く。無い子は飛ばす。
+fn stampTree(entry: *types.DirEntry, dir: std.fs.Dir) !void {
+    const st = try posix.fstat(dir.fd);
+    entry.dev = types.devToU64(st.dev);
+    entry.ino = types.inoToU64(st.ino);
+    for (entry.children) |*child| {
+        var child_dir = dir.openDir(child.nameSlice(), .{}) catch continue;
+        defer child_dir.close();
+        try stampTree(child, child_dir);
+    }
+}
+
 test "buildItemList: flat entries (no expansion)" {
     const allocator = std.testing.allocator;
     var children = [_]types.DirEntry{
@@ -1063,6 +1179,11 @@ test "deleteItem: expanded child removes that directory, not a same-named root e
         makeEntry("src", 100, &.{}),
     };
     var root = makeEntry("demo", 2_000_100, &root_children);
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
     var state = try State.init(allocator, &root, base);
     defer state.deinit();
 
@@ -1121,6 +1242,11 @@ test "deleteItem: missing path stays listed and reports the error" {
     var root = makeEntry("demo", 50, &children);
     root.file_count = 2;
     root.dir_count = 2;
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
 
     var state = try State.init(allocator, &root, base);
     defer state.deinit();
@@ -1154,8 +1280,6 @@ test "deleteItem: permission failure keeps the directory and reports the error" 
     try tmp.dir.makePath("locked/victim");
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmp.dir.realpath(".", &path_buf);
-    // 親ディレクトリを書き込み不可にして、削除が AccessDenied になるようにする。
-    try posix.fchmodat(tmp.dir.fd, "locked", 0o555, 0);
     defer posix.fchmodat(tmp.dir.fd, "locked", 0o755, 0) catch {};
 
     var victim = makeEntry("victim", 10, &.{});
@@ -1168,6 +1292,13 @@ test "deleteItem: permission failure keeps the directory and reports the error" 
     var root = makeEntry("demo", 10, &root_children);
     root.file_count = 1;
     root.dir_count = 2;
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
+    // 親ディレクトリを書き込み不可にして、削除が AccessDenied になるようにする。
+    try posix.fchmodat(tmp.dir.fd, "locked", 0o555, 0);
 
     var state = try State.init(allocator, &root, base);
     defer state.deinit();
@@ -1217,6 +1348,11 @@ test "deleteItem: success subtracts size and counts from parent and root" {
     var root = makeEntry("demo", 100, &root_children);
     root.file_count = 4;
     root.dir_count = 3;
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
 
     var state = try State.init(allocator, &root, base);
     defer state.deinit();
@@ -1288,4 +1424,120 @@ test "render: control characters in directory names are visible" {
 
     try std.testing.expect(std.mem.indexOf(u8, rendered.items, "esc?[31mRED?[2Jx") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered.items, hostile) == null);
+}
+
+test "deleteItem: replaced intermediate symlink is not followed" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("tree/a/b");
+    try tmp.dir.makePath("outside/b");
+    {
+        var inside = try tmp.dir.openDir("tree/a/b", .{});
+        defer inside.close();
+        const f = try inside.createFile("keep", .{});
+        defer f.close();
+        try f.writeAll("keep");
+    }
+    {
+        var secret_dir = try tmp.dir.openDir("outside/b", .{});
+        defer secret_dir.close();
+        const f = try secret_dir.createFile("SECRET", .{});
+        defer f.close();
+        try f.writeAll("SECRET!");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath("tree", &path_buf);
+    var b_children = [_]types.DirEntry{makeEntry("b", 4, &.{})};
+    var a_children = [_]types.DirEntry{makeEntry("a", 4, &b_children)};
+    var root = makeEntry("tree", 4, &a_children);
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
+
+    var tree = try tmp.dir.openDir("tree", .{});
+    defer tree.close();
+    try posix.renameat(tree.fd, "a", tree.fd, "a.saved");
+    var outside_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const outside = try tmp.dir.realpath("outside", &outside_buf);
+    try tree.symLink(outside, "a", .{ .is_directory = true });
+
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+    try state.expanded.put(@intFromPtr(&a_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    const idx = findItem(list.items, 1, "b") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(!try state.deleteItem(list.items, idx));
+
+    var secret = try tmp.dir.openDir("outside/b", .{});
+    defer secret.close();
+    const secret_file = try secret.openFile("SECRET", .{});
+    secret_file.close();
+    var saved = try tmp.dir.openDir("tree/a.saved/b", .{});
+    defer saved.close();
+    const keep = try saved.openFile("keep", .{});
+    keep.close();
+}
+
+test "deleteItem: directory replaced by another inode is not deleted" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("tree/a/b");
+    try tmp.dir.makePath("tree/decoy/b");
+    {
+        var inside = try tmp.dir.openDir("tree/a/b", .{});
+        defer inside.close();
+        const f = try inside.createFile("keep", .{});
+        defer f.close();
+        try f.writeAll("keep");
+    }
+    {
+        var secret_dir = try tmp.dir.openDir("tree/decoy/b", .{});
+        defer secret_dir.close();
+        const f = try secret_dir.createFile("SECRET", .{});
+        defer f.close();
+        try f.writeAll("SECRET!");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath("tree", &path_buf);
+    var b_children = [_]types.DirEntry{makeEntry("b", 4, &.{})};
+    var a_children = [_]types.DirEntry{makeEntry("a", 4, &b_children)};
+    var root = makeEntry("tree", 4, &a_children);
+    {
+        var base_dir = try std.fs.openDirAbsolute(base, .{});
+        defer base_dir.close();
+        try stampTree(&root, base_dir);
+    }
+
+    var tree = try tmp.dir.openDir("tree", .{});
+    defer tree.close();
+    try posix.renameat(tree.fd, "a", tree.fd, "a.saved");
+    try posix.renameat(tree.fd, "decoy", tree.fd, "a");
+
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+    try state.expanded.put(@intFromPtr(&a_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    const idx = findItem(list.items, 1, "b") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(!try state.deleteItem(list.items, idx));
+
+    var secret = try tmp.dir.openDir("tree/a/b", .{});
+    defer secret.close();
+    const secret_file = try secret.openFile("SECRET", .{});
+    secret_file.close();
+    var saved = try tmp.dir.openDir("tree/a.saved/b", .{});
+    defer saved.close();
+    const keep = try saved.openFile("keep", .{});
+    keep.close();
 }
