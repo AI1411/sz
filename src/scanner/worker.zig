@@ -5,6 +5,7 @@
 const std = @import("std");
 const posix = std.posix;
 const queue_mod = @import("queue.zig");
+const pattern_filter = @import("pattern");
 
 /// 並列スキャン中に各ディレクトリの結果を蓄積するノード。
 /// 複数ワーカーからアトミックに更新される。
@@ -55,9 +56,28 @@ pub const WorkerContext = struct {
     cross_mount: bool,
     /// true = ファイルサイズ(st_size)を使用、false = ディスク使用量(st_blocks × 512)
     apparent: bool = false,
+    /// 空でなければ、一致したファイルだけを集計する。
+    /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
+    only_patterns: []const []const u8 = &.{},
     /// 権限エラー発生ディレクトリ数 (atomic: 複数スレッドから加算)
     perm_errors: std.atomic.Value(u32) = .{ .raw = 0 },
 };
+
+/// このディレクトリ、またはその祖先の名前が --only に一致するか。
+/// 一致していれば中のファイルは名前を問わず集計する。
+fn directorySelectsAllFiles(ctx: *const WorkerContext, node: *const ScanNode) bool {
+    if (ctx.only_patterns.len == 0) return true;
+    var current: ?*const ScanNode = node;
+    while (current) |dir_node| {
+        if (pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, dir_node.name)) return true;
+        current = dir_node.parent;
+    }
+    return false;
+}
+
+fn fileMatchesOnly(ctx: *const WorkerContext, name: []const u8) bool {
+    return pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, name);
+}
 
 fn getDeviceId(dir: std.fs.Dir) !posix.dev_t {
     const stat = try posix.fstat(dir.fd);
@@ -129,6 +149,9 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
         node.mtime = getStatMtime(s);
     }
 
+    // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
+    const count_all_files = directorySelectsAllFiles(ctx, node);
+
     var iter = dir.iterate();
     while (iter.next() catch null) |entry| {
         var kind = entry.kind;
@@ -139,6 +162,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
 
         switch (kind) {
             .file => {
+                if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
                 if (ctx.apparent) {
                     const st = dir.statFile(entry.name) catch continue;
                     node.addSize(st.size);
@@ -153,6 +177,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                 const st = dir.statFile(entry.name) catch continue;
                 switch (st.kind) {
                     .file => {
+                        if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
                         if (ctx.apparent) {
                             node.addSize(st.size);
                         } else {
@@ -199,6 +224,57 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
+
+test "worker: only_patterns skips other files and ignores extension case" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile("app.log", .{});
+        defer f.close();
+        try f.writeAll("logdata!"); // 8 bytes
+    }
+    {
+        const f = try tmp.dir.createFile("DEBUG.LOG", .{});
+        defer f.close();
+        try f.writeAll("ZZ"); // 2 bytes
+    }
+    {
+        const f = try tmp.dir.createFile("notes.txt", .{});
+        defer f.close();
+        try f.writeAll("nope"); // 4 bytes, must not count
+    }
+
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    const dir_path_copy = try allocator.dupe(u8, dir_path);
+    defer allocator.free(dir_path_copy);
+
+    var root_node = ScanNode{ .name = ".", .path = dir_path_copy };
+
+    const root_stat = try posix.fstat(tmp.dir.fd);
+    const only = [_][]const u8{"*.log"};
+    var ctx = WorkerContext{
+        .queue = &q,
+        .allocator = allocator,
+        .root_dev = root_stat.dev,
+        .follow_symlinks = false,
+        .cross_mount = false,
+        .apparent = true,
+        .only_patterns = &only,
+    };
+
+    try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
+    q.close();
+    workerFn(&ctx);
+
+    try std.testing.expectEqual(@as(u64, 10), root_node.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), root_node.file_count.load(.monotonic));
+}
 
 test "worker: file sizes are accumulated atomically" {
     var tmp = std.testing.tmpDir(.{});
