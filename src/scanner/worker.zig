@@ -8,6 +8,7 @@ const posix = std.posix;
 const queue_mod = @import("queue.zig");
 const pattern_filter = @import("pattern");
 const term_safe = @import("term_safe");
+const error_text = @import("error_text");
 
 /// 並列スキャン中に各ディレクトリの結果を蓄積するノード。
 /// キューからこのノードを取り出したワーカーだけがフィールドを書く。
@@ -268,7 +269,7 @@ fn recordScanError(ctx: *WorkerContext, dir_path: []const u8, child: ?[]const u8
         writeWarning(ctx, dir_path, child, "permission denied");
         _ = ctx.perm_errors.fetchAdd(1, .monotonic);
     } else {
-        writeWarning(ctx, dir_path, child, @errorName(err));
+        writeWarning(ctx, dir_path, child, error_text.describe(err));
         _ = ctx.skip_errors.fetchAdd(1, .monotonic);
     }
 }

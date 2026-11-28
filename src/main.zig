@@ -14,6 +14,8 @@ const preset_mod = @import("filter/preset.zig");
 const json_export = @import("json_export");
 const csv_export = @import("csv_export");
 const snapshot = @import("snapshot");
+const term_safe = @import("term_safe");
+const error_text = @import("error_text");
 
 /// TUI が raw モードのまま落ちると端末が壊れる。先に戻してから通常の panic 表示へ進む。
 pub const panic = std.debug.FullPanic(panicRestoreTerminal);
@@ -67,9 +69,21 @@ const help_text =
     \\  --only and the media/logs presets count only matching files. Extensions
     \\  match without regard to ASCII case.
     \\
+    \\EXIT STATUS:
+    \\  0  The scan finished, or help or version was printed
+    \\  1  Usage was invalid, a path could not be accessed, the scan was incomplete,
+    \\     or --assert-max was exceeded
+    \\
 ;
 
-pub fn main() !void {
+pub fn main() void {
+    run() catch |err| {
+        reportDescribed(err);
+        std.process.exit(1);
+    };
+}
+
+fn run() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -155,14 +169,24 @@ pub fn main() !void {
 
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
-    const result = try scanner.scan(allocator, parsed.path, .{
+    const result = scanner.scan(allocator, parsed.path, .{
         .follow_symlinks = parsed.follow_links,
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
-    });
+    }) catch |err| switch (err) {
+        // スレッド起動失敗は scan 側が理由付きで出している。
+        error.WorkerStartFailed => std.process.exit(1),
+        else => {
+            if (error_text.isPathError(err)) {
+                reportCannotAccess(parsed.path, err);
+                std.process.exit(1);
+            }
+            return err;
+        },
+    };
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
 
     // 権限エラーと、それ以外で読み取れなかったパスのサマリーを stderr に出す。
@@ -223,7 +247,7 @@ pub fn main() !void {
     // --compare: スナップショットと比較表示
     if (parsed.compare_path) |cp| {
         const snap = snapshot.load(allocator, cp) catch |err| {
-            std.debug.print("error: failed to load snapshot '{s}': {s}\n", .{ cp, @errorName(err) });
+            reportLabeled("sz: failed to load snapshot '", cp, err);
             std.process.exit(1);
         };
         const abs_path = resolveAbsolute(allocator, parsed.path);
@@ -332,6 +356,39 @@ fn launchesTui(parsed: *const args_mod.Args) bool {
 
 fn exitIfScanIncomplete(result: types.ScanResult) void {
     if (scanIsIncomplete(result)) std.process.exit(1);
+}
+
+fn writeStderr(msg: []const u8) void {
+    std.fs.File.stderr().writeAll(msg) catch {};
+}
+
+fn reportDescribed(err: anyerror) void {
+    var buf: [160]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "sz: {s}\n", .{error_text.describe(err)}) catch "sz: Unexpected error\n";
+    writeStderr(msg);
+}
+
+fn reportCannotAccess(path: []const u8, err: anyerror) void {
+    reportLabeled("sz: cannot access '", path, err);
+}
+
+fn reportLabeled(prefix: []const u8, path: []const u8, err: anyerror) void {
+    var buf: [std.fs.max_path_bytes + 160]u8 = undefined;
+    const msg = formatLabeled(&buf, prefix, path, err) catch blk: {
+        break :blk std.fmt.bufPrint(&buf, "{s}path': {s}\n", .{ prefix, error_text.describe(err) }) catch "sz: Unexpected error\n";
+    };
+    writeStderr(msg);
+}
+
+fn formatLabeled(buf: []u8, prefix: []const u8, path: []const u8, err: anyerror) ![]u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const w = stream.writer();
+    try w.writeAll(prefix);
+    try term_safe.write(w, path);
+    try w.writeAll("': ");
+    try w.writeAll(error_text.describe(err));
+    try w.writeByte('\n');
+    return stream.getWritten();
 }
 
 fn resolveAbsolute(allocator: std.mem.Allocator, path: []const u8) []const u8 {
@@ -513,6 +570,37 @@ test "incomplete scan is a failed exit" {
     try std.testing.expect(!scanIsIncomplete(.{ .root = root }));
     try std.testing.expect(scanIsIncomplete(.{ .root = root, .perm_errors = 1 }));
     try std.testing.expect(scanIsIncomplete(.{ .root = root, .skip_errors = 1 }));
+}
+
+// Issue #99: パスにアクセスできないときは Zig のエラー名ではなく対象と理由を出す。
+test "access errors name the path and a reason" {
+    var buf: [160]u8 = undefined;
+    const missing = try formatLabeled(&buf, "sz: cannot access '", "/nonexistent", error.FileNotFound);
+    try std.testing.expectEqualStrings(
+        "sz: cannot access '/nonexistent': No such file or directory\n",
+        missing,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, missing, "FileNotFound") == null);
+
+    const file = try formatLabeled(&buf, "sz: cannot access '", "README.md", error.NotDir);
+    try std.testing.expectEqualStrings(
+        "sz: cannot access 'README.md': Not a directory\n",
+        file,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, file, "NotDir") == null);
+
+    const hostile = try formatLabeled(&buf, "sz: cannot access '", "esc\x1b[2Jx", error.AccessDenied);
+    try std.testing.expectEqualStrings(
+        "sz: cannot access 'esc?[2Jx': Permission denied\n",
+        hostile,
+    );
+
+    try std.testing.expectEqualStrings("No such file or directory", error_text.describe(error.FileNotFound));
+    try std.testing.expectEqualStrings("Not a directory", error_text.describe(error.NotDir));
+    try std.testing.expectEqualStrings("Unexpected error", error_text.describe(error.Unexpected));
+    try std.testing.expect(error_text.isPathError(error.FileNotFound));
+    try std.testing.expect(error_text.isPathError(error.NotDir));
+    try std.testing.expect(!error_text.isPathError(error.OutOfMemory));
 }
 
 fn fixtureEntry(

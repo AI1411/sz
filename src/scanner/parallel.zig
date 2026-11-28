@@ -9,6 +9,7 @@ const types = @import("types");
 const queue_mod = @import("queue.zig");
 const worker_mod = @import("worker.zig");
 const jobs_limit = @import("jobs");
+const error_text = @import("error_text");
 
 pub const ScanOptions = struct {
     /// シンボリックリンクを追跡するか（デフォルト: 追跡しない）
@@ -208,8 +209,9 @@ pub fn scan(
     const threads = try scan_allocator.alloc(std.Thread, thread_count);
     const started = startWorkers(threads, &q, &ctx, spawnScanWorker) catch |err| {
         // startWorkers が起動済みスレッドを join する。ノードはアリーナの defer が捨てる。
-        std.debug.print("error: failed to start worker threads: {s}\n", .{@errorName(err)});
-        return err;
+        // 呼び出し側は WorkerStartFailed を二重に表示しない。
+        std.debug.print("sz: failed to start worker threads: {s}\n", .{error_text.describe(err)});
+        return error.WorkerStartFailed;
     };
 
     // 全作業完了を待機してキューをクローズ（ワーカーが終了できるようにする）

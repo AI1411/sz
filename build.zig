@@ -14,6 +14,9 @@ pub fn build(b: *std.Build) void {
     const term_safe_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/term_safe.zig"),
     });
+    const error_text_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/error_text.zig"),
+    });
     const bar_mod = b.createModule(.{
         .root_source_file = b.path("src/render/bar.zig"),
     });
@@ -60,6 +63,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("csv_export", csv_export_mod);
     exe_mod.addImport("pattern", pattern_mod);
     exe_mod.addImport("term_safe", term_safe_mod);
+    exe_mod.addImport("error_text", error_text_mod);
     exe_mod.addImport("jobs", jobs_mod);
 
     const exe = b.addExecutable(.{
@@ -94,6 +98,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("csv_export", csv_export_mod);
     test_mod.addImport("pattern", pattern_mod);
     test_mod.addImport("term_safe", term_safe_mod);
+    test_mod.addImport("error_text", error_text_mod);
     test_mod.addImport("jobs", jobs_mod);
 
     const unit_tests = b.addTest(.{
@@ -139,6 +144,7 @@ pub fn build(b: *std.Build) void {
     scanner_parallel_test_mod.addImport("types", types_mod);
     scanner_parallel_test_mod.addImport("pattern", pattern_mod);
     scanner_parallel_test_mod.addImport("term_safe", term_safe_mod);
+    scanner_parallel_test_mod.addImport("error_text", error_text_mod);
     scanner_parallel_test_mod.addImport("jobs", jobs_mod);
     const scanner_parallel_tests = b.addTest(.{ .root_module = scanner_parallel_test_mod });
     const run_scanner_parallel_tests = b.addRunArtifact(scanner_parallel_tests);
@@ -240,6 +246,18 @@ pub fn build(b: *std.Build) void {
     interactive_tty_test_mod.addOptions("build_options", interactive_tty_options);
     const interactive_tty_tests = b.addTest(.{ .root_module = interactive_tty_test_mod });
     const run_interactive_tty_tests = b.addRunArtifact(interactive_tty_tests);
+
+    // 存在しないパスとファイルを渡したときのメッセージ回帰テスト。
+    const access_error_options = b.addOptions();
+    access_error_options.addOptionPath("sz_exe", exe.getEmittedBin());
+    const access_error_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/access_error_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    access_error_test_mod.addOptions("build_options", access_error_options);
+    const access_error_tests = b.addTest(.{ .root_module = access_error_test_mod });
+    const run_access_error_tests = b.addRunArtifact(access_error_tests);
 
     // filter/pattern.zig テスト
     const filter_pattern_test_mod = b.createModule(.{
@@ -351,6 +369,7 @@ pub fn build(b: *std.Build) void {
     scanner_parallel_mod.addImport("types", types_mod);
     scanner_parallel_mod.addImport("pattern", pattern_mod);
     scanner_parallel_mod.addImport("term_safe", term_safe_mod);
+    scanner_parallel_mod.addImport("error_text", error_text_mod);
     scanner_parallel_mod.addImport("jobs", jobs_mod);
     const bench_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/bench_test.zig"),
@@ -383,6 +402,7 @@ pub fn build(b: *std.Build) void {
     });
     scanner_worker_test_mod.addImport("pattern", pattern_mod);
     scanner_worker_test_mod.addImport("term_safe", term_safe_mod);
+    scanner_worker_test_mod.addImport("error_text", error_text_mod);
     const scanner_worker_tests = b.addTest(.{ .root_module = scanner_worker_test_mod });
     const run_scanner_worker_tests = b.addRunArtifact(scanner_worker_tests);
 
@@ -438,6 +458,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_compare_tests.step);
     test_step.dependOn(&run_tui_tests.step);
     test_step.dependOn(&run_interactive_tty_tests.step);
+    test_step.dependOn(&run_access_error_tests.step);
 
     // ─── ベンチマーク ─────────────────────────────────────────────────────────
     const bench_step = b.step("bench", "Run benchmark tests");
