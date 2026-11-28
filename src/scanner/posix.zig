@@ -18,20 +18,38 @@ fn getDeviceId(dir: std.fs.Dir) !posix.dev_t {
 
 /// プラットフォーム非依存で posix.Stat から mtime (秒) を取得する。
 fn getStatMtime(stat: posix.Stat) i64 {
-    // Linux: stat.mtim.tv_sec / macOS: stat.mtimespec.sec
+    // Linux: stat.mtim (timespec のフィールド名は tv_sec または sec)
+    // macOS: stat.mtimespec.sec
     if (comptime @hasField(posix.Stat, "mtim")) {
-        return @intCast(stat.mtim.tv_sec);
+        const mtim = stat.mtim;
+        const T = @TypeOf(mtim);
+        if (comptime @hasField(T, "tv_sec")) {
+            return @intCast(mtim.tv_sec);
+        } else if (comptime @hasField(T, "sec")) {
+            return @intCast(mtim.sec);
+        }
     } else if (comptime @hasField(posix.Stat, "mtimespec")) {
         return @intCast(stat.mtimespec.sec);
     }
     return 0;
 }
 
+/// dev_t は macOS で符号付き (i32)、Linux で符号なし (u64) のため、
+/// 符号付きは i64 へ符号拡張してからビットを保ち、符号なしはそのまま u64 にする。
+fn devToU64(dev: posix.dev_t) u64 {
+    return switch (@typeInfo(posix.dev_t)) {
+        .int => |info| switch (info.signedness) {
+            .signed => @bitCast(@as(i64, dev)),
+            .unsigned => @as(u64, dev),
+        },
+        else => @compileError("posix.dev_t is not an integer"),
+    };
+}
+
 /// (dev, inode) を 128 ビットキーに変換してループ検出に使用する。
 const InodeKey = u128;
 fn inodeKey(dev: posix.dev_t, ino: posix.ino_t) InodeKey {
-    // dev_t は macOS で i32, Linux で u64 など環境依存のため符号拡張してから u64 に変換する
-    const dev64: u64 = @bitCast(@as(i64, dev));
+    const dev64: u64 = devToU64(dev);
     const ino64: u64 = @intCast(ino);
     return (@as(u128, dev64) << 64) | @as(u128, ino64);
 }
