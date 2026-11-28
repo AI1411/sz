@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("types");
 const json_export = @import("json_export");
+const term_safe = @import("term_safe");
 
 /// スナップショットの1エントリ（パスとサイズのペア）。
 pub const SnapshotEntry = struct {
@@ -132,16 +133,10 @@ pub fn writeAssumptionWarnings(
 ) !void {
     if (snap.absolute_path) |recorded| {
         if (!std.mem.eql(u8, recorded, absolute_path)) {
-            try writer.print(
-                "warning: snapshot target '{s}' does not match scan target '{s}'\n",
-                .{ recorded, absolute_path },
-            );
+            try writePathWarning(writer, recorded, absolute_path);
         }
     } else if (!std.mem.eql(u8, snap.root_path, scan_path)) {
-        try writer.print(
-            "warning: snapshot target '{s}' does not match scan target '{s}'\n",
-            .{ snap.root_path, scan_path },
-        );
+        try writePathWarning(writer, snap.root_path, scan_path);
     }
 
     if (snap.options) |recorded| {
@@ -151,6 +146,14 @@ pub fn writeAssumptionWarnings(
             "warning: snapshot does not record scan options, but this scan sets size or filter options\n",
         );
     }
+}
+
+fn writePathWarning(writer: anytype, recorded: []const u8, scanned: []const u8) !void {
+    try writer.writeAll("warning: snapshot target '");
+    try term_safe.write(writer, recorded);
+    try writer.writeAll("' does not match scan target '");
+    try term_safe.write(writer, scanned);
+    try writer.writeAll("'\n");
 }
 
 fn writeOptionDiff(

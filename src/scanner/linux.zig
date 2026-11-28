@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const types = @import("types.zig");
+const term_safe = @import("term_safe");
 
 // posix.zig の ScanOptions と互換性を持たせる
 pub const ScanOptions = struct {
@@ -180,10 +181,11 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                         }) catch |err| switch (err) {
                             error.AccessDenied => {
                                 var warn_buf: [512]u8 = undefined;
-                                const warn_msg = std.fmt.bufPrint(
+                                const warn_msg = term_safe.frame(
                                     &warn_buf,
-                                    "sz: warning: cannot access '{s}': permission denied\n",
-                                    .{entry_name},
+                                    "sz: warning: cannot access '",
+                                    entry_name,
+                                    "': permission denied\n",
                                 ) catch "sz: warning: permission denied\n";
                                 std.fs.File.stderr().writeAll(warn_msg) catch {};
                                 continue;
@@ -383,10 +385,11 @@ const linux_impl = if (builtin.os.tag == .linux) struct {
                         }) catch |err| switch (err) {
                             error.AccessDenied => {
                                 var warn_buf: [512]u8 = undefined;
-                                const warn_msg = std.fmt.bufPrint(
+                                const warn_msg = term_safe.frame(
                                     &warn_buf,
-                                    "sz: warning: cannot access '{s}': permission denied\n",
-                                    .{entry_name},
+                                    "sz: warning: cannot access '",
+                                    entry_name,
+                                    "': permission denied\n",
                                 ) catch "sz: warning: permission denied\n";
                                 std.fs.File.stderr().writeAll(warn_msg) catch {};
                                 continue;
@@ -540,10 +543,11 @@ fn scanDirPosix(
                 }) catch |err| switch (err) {
                     error.AccessDenied => {
                         var warn_buf: [512]u8 = undefined;
-                        const warn_msg = std.fmt.bufPrint(
+                        const warn_msg = term_safe.frame(
                             &warn_buf,
-                            "sz: warning: cannot access '{s}': permission denied\n",
-                            .{entry.name},
+                            "sz: warning: cannot access '",
+                            entry.name,
+                            "': permission denied\n",
                         ) catch "sz: warning: permission denied\n";
                         std.fs.File.stderr().writeAll(warn_msg) catch {};
                         continue;

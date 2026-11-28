@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const posix = std.posix;
+const term_safe = @import("term_safe");
 
 // ─── ターミナル制御 ────────────────────────────────────────────────────────────
 
@@ -494,14 +495,16 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
     try writer.writeAll(esc.dim);
     try writer.writeAll(" Path: ");
     const root = state.currentRoot();
-    try writer.writeAll(root.nameSlice());
+    try term_safe.write(writer, root.nameSlice());
     try writer.writeAll(esc.reset);
     try writer.writeByte('\n');
 
     // ルートサイズ
     var root_size_buf: [16]u8 = undefined;
     const root_size_str = size_fmt.fmt(&root_size_buf, root.total_size);
-    try writer.print("  {s:>7}  {s}\n", .{ root_size_str, root.nameSlice() });
+    try writer.print("  {s:>7}  ", .{root_size_str});
+    try term_safe.write(writer, root.nameSlice());
+    try writer.writeByte('\n');
     try writer.writeByte('\n');
 
     // ヘッダー行を除いたコンテンツ行数
@@ -549,13 +552,13 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
             try writer.writeAll(esc.bg_blue ++ esc.fg_white ++ esc.bold);
         }
 
-        try writer.print("  {s}{s}{s}{s:>7}  {s}", .{
+        try writer.print("  {s}{s}{s}{s:>7}  ", .{
             prefix,
             connector,
             indicator,
             size_str,
-            item.entry.nameSlice(),
         });
+        try term_safe.write(writer, item.entry.nameSlice());
 
         if (is_cursor) {
             try writer.writeAll(esc.reset);
@@ -576,7 +579,9 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
 
     if (state.statusMessage()) |msg| {
         try writer.writeAll(esc.bold ++ esc.fg_red);
-        try writer.print("  {s}\n", .{msg});
+        try writer.writeAll("  ");
+        try term_safe.write(writer, msg);
+        try writer.writeByte('\n');
         try writer.writeAll(esc.reset);
     }
 
@@ -588,7 +593,9 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
         var size_buf: [16]u8 = undefined;
         const size_str = size_fmt.fmt(&size_buf, item.entry.total_size);
         try writer.writeAll(esc.bold ++ esc.fg_red);
-        try writer.print("\n  Delete {s} ({s})? [y/N] ", .{ path, size_str });
+        try writer.writeAll("\n  Delete ");
+        try term_safe.write(writer, path);
+        try writer.print(" ({s})? [y/N] ", .{size_str});
         try writer.writeAll(esc.reset);
     }
 }
@@ -1262,4 +1269,23 @@ test "render: delete confirm shows full path and size" {
     var rendered = try renderToString(allocator, &state, list.items);
     defer rendered.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, rendered.items, "Delete /demo/a (40 B)? [y/N]") != null);
+}
+
+test "render: control characters in directory names are visible" {
+    const allocator = std.testing.allocator;
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 40, &.{}),
+    };
+    var root = makeEntry(hostile, 40, &children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    var rendered = try renderToString(allocator, &state, list.items);
+    defer rendered.deinit(allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "esc?[31mRED?[2Jx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, hostile) == null);
 }

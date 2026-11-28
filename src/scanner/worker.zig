@@ -6,6 +6,7 @@ const std = @import("std");
 const posix = std.posix;
 const queue_mod = @import("queue.zig");
 const pattern_filter = @import("pattern");
+const term_safe = @import("term_safe");
 
 /// 並列スキャン中に各ディレクトリの結果を蓄積するノード。
 /// 複数ワーカーからアトミックに更新される。
@@ -209,14 +210,31 @@ fn isPermissionError(err: anyerror) bool {
 }
 
 /// 警告に載せるパス。子エントリがあるときは親のフルパスと結合する。
+/// パス中の制御文字は端末に出す前に `?` へ置換する。
 fn formatAccessWarning(buf: []u8, dir_path: []const u8, child: ?[]const u8, reason: []const u8) ![]u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const w = stream.writer();
+    try w.writeAll("sz: warning: cannot access '");
+    try term_safe.write(w, dir_path);
     if (child) |name| {
-        const sep: []const u8 = if (dir_path.len > 0 and dir_path[dir_path.len - 1] == '/') "" else "/";
-        return std.fmt.bufPrint(buf, "sz: warning: cannot access '{s}{s}{s}': {s}\n", .{
-            dir_path, sep, name, reason,
-        });
+        if (!(dir_path.len > 0 and dir_path[dir_path.len - 1] == '/')) try w.writeByte('/');
+        try term_safe.write(w, name);
     }
-    return std.fmt.bufPrint(buf, "sz: warning: cannot access '{s}': {s}\n", .{ dir_path, reason });
+    try w.writeAll("': ");
+    try w.writeAll(reason);
+    try w.writeByte('\n');
+    return stream.getWritten();
+}
+
+fn formatLoopWarning(buf: []u8, dir_path: []const u8, name: []const u8) ![]u8 {
+    var stream = std.io.fixedBufferStream(buf);
+    const w = stream.writer();
+    try w.writeAll("sz: warning: symbolic link loop detected at '");
+    try term_safe.write(w, dir_path);
+    if (!(dir_path.len > 0 and dir_path[dir_path.len - 1] == '/')) try w.writeByte('/');
+    try term_safe.write(w, name);
+    try w.writeAll("'\n");
+    return stream.getWritten();
 }
 
 fn writeWarning(ctx: *WorkerContext, dir_path: []const u8, child: ?[]const u8, reason: []const u8) void {
@@ -337,12 +355,8 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                         };
                         if (!first_visit) {
                             var warn_buf: [std.fs.max_path_bytes * 2 + 80]u8 = undefined;
-                            const sep: []const u8 = if (item.path.len > 0 and item.path[item.path.len - 1] == '/') "" else "/";
-                            const warn_msg = std.fmt.bufPrint(
-                                &warn_buf,
-                                "sz: warning: symbolic link loop detected at '{s}{s}{s}'\n",
-                                .{ item.path, sep, entry.name },
-                            ) catch "sz: warning: symlink loop detected\n";
+                            const warn_msg = formatLoopWarning(&warn_buf, item.path, entry.name) catch
+                                "sz: warning: symlink loop detected\n";
                             ctx.warn_mutex.lock();
                             defer ctx.warn_mutex.unlock();
                             std.fs.File.stderr().writeAll(warn_msg) catch {};
@@ -568,6 +582,17 @@ test "warning names the full path, not only the basename" {
         "sz: warning: cannot access '/Users/me/Library/Mail': NameTooLong\n",
         child,
     );
+}
+
+test "warning replaces control characters in directory names" {
+    var buf: [160]u8 = undefined;
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    const msg = try formatAccessWarning(&buf, "/tmp", hostile, "permission denied");
+    try std.testing.expectEqualStrings(
+        "sz: warning: cannot access '/tmp/esc?[31mRED?[2Jx': permission denied\n",
+        msg,
+    );
+    try std.testing.expect(std.mem.indexOfScalar(u8, msg, 0x1b) == null);
 }
 
 fn testingContext(

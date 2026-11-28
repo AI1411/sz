@@ -6,6 +6,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const snapshot_mod = @import("snapshot");
+const term_safe = @import("term_safe");
 
 /// 変化の種類
 const ChangeKind = enum {
@@ -60,8 +61,9 @@ pub fn render(
     var diff_buf: [32]u8 = undefined;
     const diff_str = fmtDiff(&diff_buf, total_diff);
 
-    try writer.print("  {s}  ·  {s} ({s} since snapshot)\n\n", .{
-        current.nameSlice(),
+    try writer.writeAll("  ");
+    try term_safe.write(writer, current.nameSlice());
+    try writer.print("  ·  {s} ({s} since snapshot)\n\n", .{
         root_size_str,
         diff_str,
     });
@@ -114,9 +116,7 @@ fn renderLevel(
         const del_diff: i64 = -@as(i64, @intCast(entry.size));
         var del_diff_buf: [32]u8 = undefined;
         const del_diff_str = fmtDiff(&del_diff_buf, del_diff);
-        try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-            "DELETED", "---", del_diff_str, display,
-        });
+        try writeRow(writer, "DELETED", "---", del_diff_str, display);
     }
 }
 
@@ -133,17 +133,13 @@ fn writeSizeChange(writer: anytype, name: []const u8, current_size: u64, prev_si
     const diff_row_str = fmtDiff(&diff_row_buf, diff);
 
     if (diff == 0) {
-        try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-            "unchanged", size_str, diff_row_str, name,
-        });
+        try writeRow(writer, "unchanged", size_str, diff_row_str, name);
         return;
     }
 
     var pct_buf: [16]u8 = undefined;
     const pct_str = fmtPct(&pct_buf, diff, prev_size);
-    try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-        pct_str, size_str, diff_row_str, name,
-    });
+    try writeRow(writer, pct_str, size_str, diff_row_str, name);
 }
 
 fn writeMarked(writer: anytype, label: []const u8, size: u64, diff: i64, name: []const u8) !void {
@@ -151,9 +147,13 @@ fn writeMarked(writer: anytype, label: []const u8, size: u64, diff: i64, name: [
     const size_str = size_fmt.fmt(&size_buf, size);
     var diff_buf: [32]u8 = undefined;
     const diff_str = fmtDiff(&diff_buf, diff);
-    try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-        label, size_str, diff_str, name,
-    });
+    try writeRow(writer, label, size_str, diff_str, name);
+}
+
+fn writeRow(writer: anytype, label: []const u8, size_str: []const u8, diff_str: []const u8, name: []const u8) !void {
+    try writer.print("  {s:<10}  {s:>9}  {s:>10}  ", .{ label, size_str, diff_str });
+    try term_safe.write(writer, name);
+    try writer.writeByte('\n');
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -297,4 +297,25 @@ test "render: compare reports nested changes" {
     try std.testing.expect(std.mem.indexOf(u8, output, "NEW") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "src/other") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "DELETED") != null);
+}
+
+test "render: control characters in directory names are visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    const child = namedEntry(hostile, 10, &.{});
+    var children = [_]types.DirEntry{child};
+    const root_name = "project";
+    const root = namedEntry(root_name, 10, &children);
+
+    const snap = snapshot_mod.Snapshot{
+        .root_path = "/tmp/project",
+        .total_size = 0,
+        .entries = &.{},
+    };
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, &snap);
+
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "esc?[31mRED?[2Jx") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x1b) == null);
 }

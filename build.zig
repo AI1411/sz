@@ -11,6 +11,9 @@ pub fn build(b: *std.Build) void {
     const size_fmt_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/size_fmt.zig"),
     });
+    const term_safe_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/term_safe.zig"),
+    });
     const bar_mod = b.createModule(.{
         .root_source_file = b.path("src/render/bar.zig"),
     });
@@ -25,6 +28,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/export/csv.zig"),
     });
     csv_export_mod.addImport("types", types_mod);
+    csv_export_mod.addImport("term_safe", term_safe_mod);
 
     // export/snapshot.zig: load/save 機能。render/compare.zig から "snapshot" で参照される
     const shared_snapshot_mod = b.createModule(.{
@@ -32,6 +36,7 @@ pub fn build(b: *std.Build) void {
     });
     shared_snapshot_mod.addImport("types", types_mod);
     shared_snapshot_mod.addImport("json_export", json_export_mod);
+    shared_snapshot_mod.addImport("term_safe", term_safe_mod);
 
     // filter/pattern.zig: スキャナが --only をファイル名に適用する
     const pattern_mod = b.createModule(.{
@@ -51,6 +56,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("json_export", json_export_mod);
     exe_mod.addImport("csv_export", csv_export_mod);
     exe_mod.addImport("pattern", pattern_mod);
+    exe_mod.addImport("term_safe", term_safe_mod);
 
     const exe = b.addExecutable(.{
         .name = "sz",
@@ -83,6 +89,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("json_export", json_export_mod);
     test_mod.addImport("csv_export", csv_export_mod);
     test_mod.addImport("pattern", pattern_mod);
+    test_mod.addImport("term_safe", term_safe_mod);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -113,6 +120,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    scanner_posix_test_mod.addImport("term_safe", term_safe_mod);
     const scanner_posix_tests = b.addTest(.{ .root_module = scanner_posix_test_mod });
     const run_scanner_posix_tests = b.addRunArtifact(scanner_posix_tests);
 
@@ -124,6 +132,7 @@ pub fn build(b: *std.Build) void {
     });
     scanner_parallel_test_mod.addImport("types", types_mod);
     scanner_parallel_test_mod.addImport("pattern", pattern_mod);
+    scanner_parallel_test_mod.addImport("term_safe", term_safe_mod);
     const scanner_parallel_tests = b.addTest(.{ .root_module = scanner_parallel_test_mod });
     const run_scanner_parallel_tests = b.addRunArtifact(scanner_parallel_tests);
 
@@ -145,6 +154,15 @@ pub fn build(b: *std.Build) void {
     const ansi_tests = b.addTest(.{ .root_module = ansi_test_mod });
     const run_ansi_tests = b.addRunArtifact(ansi_tests);
 
+    // utils/term_safe.zig テスト
+    const term_safe_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/term_safe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const term_safe_tests = b.addTest(.{ .root_module = term_safe_test_mod });
+    const run_term_safe_tests = b.addRunArtifact(term_safe_tests);
+
     // render/bar.zig テスト
     const bar_test_mod = b.createModule(.{
         .root_source_file = b.path("src/render/bar.zig"),
@@ -163,6 +181,7 @@ pub fn build(b: *std.Build) void {
     tree_test_mod.addImport("types", types_mod);
     tree_test_mod.addImport("size_fmt", size_fmt_mod);
     tree_test_mod.addImport("bar", bar_mod);
+    tree_test_mod.addImport("term_safe", term_safe_mod);
     const tree_tests = b.addTest(.{ .root_module = tree_test_mod });
     const run_tree_tests = b.addRunArtifact(tree_tests);
 
@@ -174,6 +193,7 @@ pub fn build(b: *std.Build) void {
     });
     flat_test_mod.addImport("types", types_mod);
     flat_test_mod.addImport("size_fmt", size_fmt_mod);
+    flat_test_mod.addImport("term_safe", term_safe_mod);
     const flat_tests = b.addTest(.{ .root_module = flat_test_mod });
     const run_flat_tests = b.addRunArtifact(flat_tests);
 
@@ -186,6 +206,7 @@ pub fn build(b: *std.Build) void {
     compare_test_mod.addImport("types", types_mod);
     compare_test_mod.addImport("size_fmt", size_fmt_mod);
     compare_test_mod.addImport("snapshot", shared_snapshot_mod);
+    compare_test_mod.addImport("term_safe", term_safe_mod);
     const compare_tests = b.addTest(.{ .root_module = compare_test_mod });
     const run_compare_tests = b.addRunArtifact(compare_tests);
 
@@ -197,6 +218,7 @@ pub fn build(b: *std.Build) void {
     });
     tui_test_mod.addImport("types", types_mod);
     tui_test_mod.addImport("size_fmt", size_fmt_mod);
+    tui_test_mod.addImport("term_safe", term_safe_mod);
     const tui_tests = b.addTest(.{ .root_module = tui_test_mod });
     const run_tui_tests = b.addRunArtifact(tui_tests);
 
@@ -287,6 +309,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     export_csv_test_mod.addImport("types", types_mod);
+    export_csv_test_mod.addImport("term_safe", term_safe_mod);
     const export_csv_tests = b.addTest(.{ .root_module = export_csv_test_mod });
     const run_export_csv_tests = b.addRunArtifact(export_csv_tests);
 
@@ -298,6 +321,7 @@ pub fn build(b: *std.Build) void {
     });
     export_snapshot_test_mod.addImport("types", types_mod);
     export_snapshot_test_mod.addImport("json_export", json_export_mod);
+    export_snapshot_test_mod.addImport("term_safe", term_safe_mod);
     const export_snapshot_tests = b.addTest(.{ .root_module = export_snapshot_test_mod });
     const run_export_snapshot_tests = b.addRunArtifact(export_snapshot_tests);
 
@@ -307,6 +331,7 @@ pub fn build(b: *std.Build) void {
     });
     scanner_parallel_mod.addImport("types", types_mod);
     scanner_parallel_mod.addImport("pattern", pattern_mod);
+    scanner_parallel_mod.addImport("term_safe", term_safe_mod);
     const bench_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/bench_test.zig"),
         .target = target,
@@ -336,6 +361,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     scanner_worker_test_mod.addImport("pattern", pattern_mod);
+    scanner_worker_test_mod.addImport("term_safe", term_safe_mod);
     const scanner_worker_tests = b.addTest(.{ .root_module = scanner_worker_test_mod });
     const run_scanner_worker_tests = b.addRunArtifact(scanner_worker_tests);
 
@@ -343,6 +369,7 @@ pub fn build(b: *std.Build) void {
     const scanner_posix_mod = b.createModule(.{
         .root_source_file = b.path("src/scanner/posix.zig"),
     });
+    scanner_posix_mod.addImport("term_safe", term_safe_mod);
     const scanner_integration_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/scanner_test.zig"),
         .target = target,
@@ -358,6 +385,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    scanner_linux_test_mod.addImport("term_safe", term_safe_mod);
     const scanner_linux_tests = b.addTest(.{ .root_module = scanner_linux_test_mod });
     const run_scanner_linux_tests = b.addRunArtifact(scanner_linux_tests);
 
@@ -373,6 +401,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_scanner_linux_tests.step);
     test_step.dependOn(&run_size_fmt_tests.step);
     test_step.dependOn(&run_ansi_tests.step);
+    test_step.dependOn(&run_term_safe_tests.step);
     test_step.dependOn(&run_bar_tests.step);
     test_step.dependOn(&run_tree_tests.step);
     test_step.dependOn(&run_flat_tests.step);
