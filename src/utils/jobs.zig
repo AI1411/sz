@@ -3,6 +3,10 @@ const std = @import("std");
 /// `-j` / `--jobs` が作るワーカー数の絶対上限。
 pub const max_jobs: u32 = 256;
 
+/// `-j` を省略したときのワーカー数の上限。
+/// コア数そのままだと 8 スレッドより CPU 時間が増え、実時間も長くなる。
+pub const default_jobs_limit: u32 = 8;
+
 fn cpuCount() u32 {
     const n = std.Thread.getCpuCount() catch 1;
     if (n == 0) return 1;
@@ -25,8 +29,15 @@ pub fn clampJobs(requested: u32) u32 {
     return @min(requested, cap);
 }
 
-/// `null` は CPU コア数（`max_jobs` 以下）。指定があれば `clampJobs`。
+/// `cpu` 台で `-j` を省略したときのワーカー数。0 は 1 台。
+pub fn defaultThreadCount(cpu: u32) u32 {
+    if (cpu == 0) return 1;
+    return @min(cpu, default_jobs_limit);
+}
+
+/// `null` は min(CPU コア数, `default_jobs_limit`)。
+/// 指定値は `clampJobs`。既定の 8 では打ち切らず、CPU 数の 4 倍かつ `max_jobs` まで使える。
 pub fn resolveThreadCount(jobs: ?u32) usize {
     if (jobs) |requested| return clampJobs(requested);
-    return @min(cpuCount(), max_jobs);
+    return defaultThreadCount(cpuCount());
 }

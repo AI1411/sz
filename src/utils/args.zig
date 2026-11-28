@@ -10,7 +10,7 @@ pub const Args = struct {
     path: []const u8,
     depth: u32,
     top: u32,
-    /// 並列ワーカー数。null = CPU コア数（自動）
+    /// 並列ワーカー数。null = min(CPU コア数, 8)
     jobs: ?u32,
     help: bool,
     version: bool,

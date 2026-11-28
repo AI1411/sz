@@ -68,6 +68,9 @@ pub const WorkerContext = struct {
     hardlinks: *HardlinkSet,
     /// 辿ったディレクトリシンボリックリンクの (dev, ino)。ループ検出に使う。
     visited: *VisitedSet,
+    /// ワーカーごとのアリーナ。空なら `allocator` を使う（単体テスト）。
+    thread_allocators: []const std.mem.Allocator = &.{},
+    allocator_claim: std.atomic.Value(usize) = .{ .raw = 0 },
     /// 権限エラー発生パス数 (atomic: 複数スレッドから加算)
     /// AccessDenied (EACCES) と PermissionDenied (EPERM) の両方を数える。
     perm_errors: std.atomic.Value(u32) = .{ .raw = 0 },
@@ -283,12 +286,19 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
     node.addFile();
 }
 
+fn workerAllocator(ctx: *WorkerContext) std.mem.Allocator {
+    if (ctx.thread_allocators.len == 0) return ctx.allocator;
+    const i = ctx.allocator_claim.fetchAdd(1, .monotonic);
+    return ctx.thread_allocators[i];
+}
+
 /// ワーカースレッドのエントリポイント。
 /// キューからディレクトリを取り出し、ファイルサイズを集計してサブディレクトリをキューに追加する。
 pub fn workerFn(ctx: *WorkerContext) void {
+    const allocator = workerAllocator(ctx);
     while (ctx.queue.dequeue()) |item| {
         defer ctx.queue.finishWorker();
-        processDir(ctx, item) catch |err| {
+        processDir(ctx, allocator, item) catch |err| {
             recordScanError(ctx, item.path, null, err);
         };
     }
@@ -299,27 +309,58 @@ fn closeOwned(dir: std.fs.Dir) void {
     owned.close();
 }
 
-/// 子ディレクトリをツリーに足す。opened があるときはその fd をキューへ渡す。
+const enqueue_batch_len = 32;
+
+const DirBatch = struct {
+    items: [enqueue_batch_len]queue_mod.WorkItem = undefined,
+    len: usize = 0,
+
+    fn push(self: *DirBatch, queue: *queue_mod.WorkQueue, item: queue_mod.WorkItem) !void {
+        self.items[self.len] = item;
+        self.len += 1;
+        if (self.len == self.items.len) try self.flush(queue);
+    }
+
+    fn flush(self: *DirBatch, queue: *queue_mod.WorkQueue) !void {
+        if (self.len == 0) return;
+        queue.enqueueMany(self.items[0..self.len]) catch |err| {
+            self.abandon();
+            return err;
+        };
+        self.len = 0;
+    }
+
+    fn abandon(self: *DirBatch) void {
+        for (self.items[0..self.len]) |item| {
+            if (item.dir) |dir| closeOwned(dir);
+        }
+        self.len = 0;
+    }
+};
+
+/// 子ディレクトリをツリーに足す。opened があるときはその fd をバッチへ渡す。
 /// パス文字列では開き直さない。失敗時に opened を閉じる。
 fn adoptChild(
     ctx: *WorkerContext,
+    allocator: std.mem.Allocator,
     parent: *ScanNode,
     parent_path: []const u8,
     name: []const u8,
     child_dir: ?std.fs.Dir,
+    batch: *DirBatch,
 ) !void {
-    const child_name = ctx.allocator.dupe(u8, name) catch |err| {
+    const child_name = allocator.dupe(u8, name) catch |err| {
         if (child_dir) |opened| closeOwned(opened);
         return err;
     };
-    const child_path = std.fs.path.join(ctx.allocator, &.{ parent_path, name }) catch |err| {
-        ctx.allocator.free(child_name);
+    const child_path = std.fs.path.join(allocator, &.{ parent_path, name }) catch |err| {
+        allocator.free(child_name);
         if (child_dir) |opened| closeOwned(opened);
         return err;
     };
-    const child_node = ctx.allocator.create(ScanNode) catch |err| {
-        ctx.allocator.free(child_path);
-        ctx.allocator.free(child_name);
+    const child_node = allocator.create(ScanNode) catch |err| {
+        allocator.free(child_path);
+        allocator.free(child_name);
         if (child_dir) |opened| closeOwned(opened);
         return err;
     };
@@ -328,24 +369,21 @@ fn adoptChild(
         .path = child_path,
         .parent = parent,
     };
-    parent.addChild(ctx.allocator, child_node) catch |err| {
-        ctx.allocator.destroy(child_node);
-        ctx.allocator.free(child_path);
-        ctx.allocator.free(child_name);
+    parent.addChild(allocator, child_node) catch |err| {
+        allocator.destroy(child_node);
+        allocator.free(child_path);
+        allocator.free(child_name);
         if (child_dir) |opened| closeOwned(opened);
         return err;
     };
     parent.addDir();
     _ = parent.remaining_children.fetchAdd(1, .monotonic);
     if (child_dir) |opened| {
-        ctx.queue.enqueue(.{ .path = child_path, .context = child_node, .dir = opened }) catch |err| {
-            closeOwned(opened);
-            return err;
-        };
+        try batch.push(ctx.queue, .{ .path = child_path, .context = child_node, .dir = opened });
     }
 }
 
-fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
+fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod.WorkItem) !void {
     // キューに載った fd を使う。絶対パスの開き直しは、途中の要素が
     // リンクに差し替わるとツリーの外を読んでしまう。
     var dir = item.dir orelse return error.FileNotFound;
@@ -362,6 +400,9 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
 
     // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
     const count_all_files = directorySelectsAllFiles(ctx, node);
+
+    var batch = DirBatch{};
+    errdefer batch.abandon();
 
     var iter = dir.iterate();
     while (true) {
@@ -427,7 +468,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                             std.fs.File.stderr().writeAll(warn_msg) catch {};
                             continue;
                         }
-                        try adoptChild(ctx, node, item.path, entry.name, child_dir);
+                        try adoptChild(ctx, allocator, node, item.path, entry.name, child_dir, &batch);
                     },
                     else => {},
                 }
@@ -438,14 +479,15 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                     .no_follow = true,
                 }) catch |err| {
                     recordScanError(ctx, item.path, entry.name, err);
-                    try adoptChild(ctx, node, item.path, entry.name, null);
+                    try adoptChild(ctx, allocator, node, item.path, entry.name, null, &batch);
                     continue;
                 };
-                try adoptChild(ctx, node, item.path, entry.name, opened);
+                try adoptChild(ctx, allocator, node, item.path, entry.name, opened, &batch);
             },
             else => {},
         }
     }
+    try batch.flush(ctx.queue);
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -809,11 +851,11 @@ test "worker: replaced intermediate directory is not followed" {
     try enqueueScan(&q, tree_path_copy, &root_node);
     const root_item = q.dequeue() orelse return error.TestUnexpectedResult;
     defer q.finishWorker();
-    try processDir(&ctx, root_item);
+    try processDir(&ctx, allocator, root_item);
 
     const a_item = q.dequeue() orelse return error.TestUnexpectedResult;
     defer q.finishWorker();
-    try processDir(&ctx, a_item);
+    try processDir(&ctx, allocator, a_item);
 
     // b を開いたあとで、途中の a をツリー外へのリンクに差し替える。
     try posix.renameat(tree_fd.fd, "a", tree_fd.fd, "a.saved");
@@ -823,7 +865,7 @@ test "worker: replaced intermediate directory is not followed" {
 
     const b_item = q.dequeue() orelse return error.TestUnexpectedResult;
     defer q.finishWorker();
-    try processDir(&ctx, b_item);
+    try processDir(&ctx, allocator, b_item);
 
     try std.testing.expectEqual(@as(usize, 1), root_node.children.items.len);
     const a_node = root_node.children.items[0];
