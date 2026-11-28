@@ -137,6 +137,12 @@ pub fn scan(
     var hardlinks = worker_mod.HardlinkSet.init(shared_allocator);
     defer hardlinks.deinit();
 
+    // ディレクトリシンボリックリンクのループ検出。ルートへ戻るリンクを打ち切るため、
+    // スキャン開始前にルートの (dev, ino) を訪問済みにする。
+    var visited = worker_mod.VisitedSet.init(shared_allocator);
+    defer visited.deinit();
+    _ = try visited.claim(root_stat.dev, root_stat.ino);
+
     // ワーカーコンテキスト
     var ctx = worker_mod.WorkerContext{
         .queue = &q,
@@ -147,6 +153,7 @@ pub fn scan(
         .apparent = options.apparent,
         .only_patterns = options.only_patterns,
         .hardlinks = &hardlinks,
+        .visited = &visited,
     };
 
     // ワーカー数を決定: --jobs 指定があればその値、なければ CPU コア数（最低1スレッド）
@@ -315,6 +322,96 @@ test "scan: follow_symlinks=true counts symlinked file" {
     const result_yes = try scan(arena.allocator(), path, .{ .follow_symlinks = true, .apparent = true });
     try std.testing.expectEqual(@as(u32, 2), result_yes.root.file_count);
     try std.testing.expectEqual(@as(u64, 10), result_yes.root.total_size);
+}
+
+fn childByName(root: types.DirEntry, name: []const u8) ?types.DirEntry {
+    for (root.children) |child| {
+        if (std.mem.eql(u8, child.nameSlice(), name)) return child;
+    }
+    return null;
+}
+
+// Issue #77: -L はディレクトリシンボリックリンクの中も集計する。
+test "scan: follow_symlinks descends into a directory symlink" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("real/sub");
+    {
+        var sub = try tmp.dir.openDir("real/sub", .{});
+        defer sub.close();
+        const f = try sub.createFile("f", .{});
+        defer f.close();
+        try f.writeAll("hi"); // 2 bytes
+    }
+    try tmp.dir.symLink("real", "linkdir", .{ .is_directory = true });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const off = try scan(arena.allocator(), path, .{ .follow_symlinks = false, .apparent = true });
+    try std.testing.expectEqual(@as(u64, 2), off.root.total_size);
+    try std.testing.expectEqual(@as(u32, 1), off.root.file_count);
+    try std.testing.expect(childByName(off.root, "linkdir") == null);
+
+    const on = try scan(arena.allocator(), path, .{ .follow_symlinks = true, .apparent = true, .jobs = 4 });
+    // real/sub/f と、linkdir 経由の同じファイル。
+    try std.testing.expectEqual(@as(u64, 4), on.root.total_size);
+    try std.testing.expectEqual(@as(u32, 2), on.root.file_count);
+
+    const linkdir = childByName(on.root, "linkdir") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 2), linkdir.total_size);
+    try std.testing.expectEqual(@as(u32, 1), linkdir.file_count);
+    const nested = childByName(linkdir, "sub") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 2), nested.total_size);
+    try std.testing.expectEqual(@as(u32, 1), nested.file_count);
+}
+
+// Issue #77: 一度辿った inode へ戻るリンクは打ち切り、スキャンが終わらない状態にしない。
+test "scan: directory symlink loop is not followed again" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile("file.txt", .{});
+        defer f.close();
+        try f.writeAll("data"); // 4 bytes
+    }
+    // スキャンルート自身へのリンク。辿ると無限再帰になる。
+    try tmp.dir.symLink(".", "loop", .{ .is_directory = true });
+
+    try tmp.dir.makeDir("nest");
+    {
+        var nest = try tmp.dir.openDir("nest", .{});
+        defer nest.close();
+        const f = try nest.createFile("f", .{});
+        defer f.close();
+        try f.writeAll("zz"); // 2 bytes
+        // nest 自身へ戻るリンク。中の again は訪問済みなので打ち切る。
+        try nest.symLink(".", "again", .{ .is_directory = true });
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const result = try scan(arena.allocator(), path, .{ .follow_symlinks = true, .apparent = true, .jobs = 4 });
+    // file.txt は 1 回 (loop -> . はルートなので辿らない)。
+    // nest/f は実ディレクトリで 1 回、nest/again が同じ中身をもう 1 回。
+    try std.testing.expectEqual(@as(u64, 4 + 2 + 2), result.root.total_size);
+    try std.testing.expectEqual(@as(u32, 3), result.root.file_count);
+    try std.testing.expect(childByName(result.root, "loop") == null);
+
+    const nest = childByName(result.root, "nest") orelse return error.TestExpectedEqual;
+    const again = childByName(nest, "again") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 2), again.total_size);
+    try std.testing.expectEqual(@as(u32, 1), again.file_count);
+    try std.testing.expect(childByName(again, "again") == null);
 }
 
 test "scan: permission denied directory is skipped" {
