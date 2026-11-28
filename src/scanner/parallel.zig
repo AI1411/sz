@@ -8,13 +8,15 @@ const posix = std.posix;
 const types = @import("types");
 const queue_mod = @import("queue.zig");
 const worker_mod = @import("worker.zig");
+const jobs_limit = @import("jobs");
 
 pub const ScanOptions = struct {
     /// シンボリックリンクを追跡するか（デフォルト: 追跡しない）
     follow_symlinks: bool = false,
     /// マウントポイントを越えてスキャンするか（デフォルト: 越えない）
     cross_mount: bool = false,
-    /// 並列ワーカー数。null = CPU コア数（自動）
+    /// 並列ワーカー数。null = CPU コア数（自動）。
+    /// 指定値は 1 以上、min(CPU 数 * 4, jobs_limit.max_jobs) 以下に収める。
     jobs: ?u32 = null,
     /// true = ファイルサイズ(st_size)を使用、false = ディスク使用量(st_blocks × 512)
     apparent: bool = false,
@@ -105,6 +107,51 @@ fn freeScanNodes(allocator: std.mem.Allocator, node: *worker_mod.ScanNode) void 
     node.children.deinit(allocator);
 }
 
+fn releaseRoot(allocator: std.mem.Allocator, root_node: *worker_mod.ScanNode) void {
+    freeScanNodes(allocator, root_node);
+    allocator.free(root_node.path);
+    allocator.free(root_node.name);
+    allocator.destroy(root_node);
+}
+
+const SpawnWorkerFn = *const fn (*worker_mod.WorkerContext) std.Thread.SpawnError!std.Thread;
+
+fn spawnScanWorker(ctx: *worker_mod.WorkerContext) std.Thread.SpawnError!std.Thread {
+    return std.Thread.spawn(.{}, worker_mod.workerFn, .{ctx});
+}
+
+fn closeWorkDir(dir: std.fs.Dir) void {
+    var owned = dir;
+    owned.close();
+}
+
+/// 起動済みワーカーを止めて join する。
+/// close してから join するので、dequeue で待っているスレッドが戻ったあとで
+/// 呼び出し元のスタック（ctx とキュー）を破棄できる。
+fn stopStartedWorkers(queue: *queue_mod.WorkQueue, started: []const std.Thread) void {
+    queue.close();
+    for (started) |t| t.join();
+    while (queue.dequeue()) |item| {
+        if (item.dir) |dir| closeWorkDir(dir);
+        queue.finishWorker();
+    }
+}
+
+fn startWorkers(
+    threads: []std.Thread,
+    queue: *queue_mod.WorkQueue,
+    ctx: *worker_mod.WorkerContext,
+    spawn_fn: SpawnWorkerFn,
+) std.Thread.SpawnError!usize {
+    var started: usize = 0;
+    errdefer stopStartedWorkers(queue, threads[0..started]);
+    for (threads) |*slot| {
+        slot.* = spawn_fn(ctx) catch |err| return err;
+        started += 1;
+    }
+    return started;
+}
+
 /// 指定パスのディレクトリを並列スキャンする。
 /// CPUコア数分のワーカースレッドを起動し、結果を DirEntry ツリーとして返す。
 pub fn scan(
@@ -164,24 +211,22 @@ pub fn scan(
         .visited = &visited,
     };
 
-    // ワーカー数を決定: --jobs 指定があればその値、なければ CPU コア数（最低1スレッド）
-    const thread_count: usize = if (options.jobs) |j|
-        @max(1, @as(usize, j))
-    else
-        @max(1, std.Thread.getCpuCount() catch 1);
+    // ワーカー数: 未指定なら CPU コア数。指定値は上限でクランプする。
+    const thread_count = jobs_limit.resolveThreadCount(options.jobs);
 
-    // ワーカースレッドを起動
     const threads = try allocator.alloc(std.Thread, thread_count);
     defer allocator.free(threads);
-    for (threads) |*t| {
-        t.* = try std.Thread.spawn(.{}, worker_mod.workerFn, .{&ctx});
-    }
+    const started = startWorkers(threads, &q, &ctx, spawnScanWorker) catch |err| {
+        // startWorkers が起動済みスレッドを join したあとでツリーを解放する。
+        releaseRoot(allocator, root_node);
+        std.debug.print("error: failed to start worker threads: {s}\n", .{@errorName(err)});
+        return err;
+    };
 
     // 全作業完了を待機してキューをクローズ（ワーカーが終了できるようにする）
     q.waitUntilDone();
 
-    // 全ワーカースレッドの終了を待機
-    for (threads) |t| {
+    for (threads[0..started]) |t| {
         t.join();
     }
 
@@ -191,10 +236,7 @@ pub fn scan(
     const skip_errors = ctx.skip_errors.load(.monotonic);
 
     // ScanNode ツリーを解放
-    freeScanNodes(allocator, root_node);
-    allocator.free(root_node.path);
-    allocator.free(root_node.name);
-    allocator.destroy(root_node);
+    releaseRoot(allocator, root_node);
 
     return types.ScanResult{
         .root = root_entry,
@@ -633,4 +675,112 @@ test "scan: path past PATH_MAX is opened from the parent directory" {
     try std.testing.expectEqual(@as(u32, 0), result.perm_errors);
     try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
     try std.testing.expectEqual(@as(u64, 2), result.root.total_size);
+}
+
+test "clampJobs bounds an explicit worker count" {
+    try std.testing.expectEqual(@as(u32, 1), jobs_limit.clampJobs(0));
+    try std.testing.expectEqual(@as(u32, 1), jobs_limit.clampJobs(1));
+    try std.testing.expect(jobs_limit.jobsCap() >= 4);
+    try std.testing.expect(jobs_limit.jobsCap() <= jobs_limit.max_jobs);
+    try std.testing.expectEqual(jobs_limit.jobsCap(), jobs_limit.clampJobs(200000));
+    try std.testing.expectEqual(jobs_limit.clampJobs(4), @min(@as(u32, 4), jobs_limit.jobsCap()));
+    const auto = jobs_limit.resolveThreadCount(null);
+    try std.testing.expect(auto >= 1);
+    try std.testing.expect(auto <= jobs_limit.max_jobs);
+    try std.testing.expectEqual(@as(usize, jobs_limit.clampJobs(200000)), jobs_limit.resolveThreadCount(200000));
+}
+
+test "scan: jobs far above the cap still completes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("file.txt", .{});
+        defer f.close();
+        try f.writeAll("hello");
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const capped = try scan(arena.allocator(), path, .{ .apparent = true, .jobs = 200000 });
+    try std.testing.expectEqual(@as(u64, 5), capped.root.total_size);
+    try std.testing.expectEqual(@as(u32, 1), capped.root.file_count);
+
+    const one = try scan(arena.allocator(), path, .{ .apparent = true, .jobs = 1 });
+    try std.testing.expectEqual(one.root.total_size, capped.root.total_size);
+    try std.testing.expectEqual(one.root.file_count, capped.root.file_count);
+}
+
+/// テスト用。途中で SystemResources を返し、起動したスレッドはキューが close されるまで待つ。
+const fail_spawn = struct {
+    var budget: std.atomic.Value(u32) = .{ .raw = 0 };
+    var entered: std.atomic.Value(u32) = .{ .raw = 0 };
+    var live: std.atomic.Value(u32) = .{ .raw = 0 };
+
+    fn worker(ctx: *worker_mod.WorkerContext) void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        _ = live.fetchAdd(1, .acq_rel);
+        defer _ = live.fetchSub(1, .acq_rel);
+        while (ctx.queue.dequeue()) |_| {
+            ctx.queue.finishWorker();
+        }
+    }
+
+    fn spawn(ctx: *worker_mod.WorkerContext) std.Thread.SpawnError!std.Thread {
+        if (budget.load(.monotonic) == 0) return error.SystemResources;
+        _ = budget.fetchSub(1, .monotonic);
+        const before = entered.load(.acquire);
+        const thread = try std.Thread.spawn(.{}, worker, .{ctx});
+        while (entered.load(.acquire) == before) {
+            std.Thread.sleep(std.time.ns_per_ms);
+        }
+        return thread;
+    }
+};
+
+fn testWorkerContext(queue: *queue_mod.WorkQueue, hardlinks: *worker_mod.HardlinkSet, visited: *worker_mod.VisitedSet) worker_mod.WorkerContext {
+    return .{
+        .queue = queue,
+        .allocator = std.testing.allocator,
+        .root_dev = 0,
+        .follow_symlinks = false,
+        .cross_mount = false,
+        .hardlinks = hardlinks,
+        .visited = visited,
+    };
+}
+
+test "spawn failure joins workers already started" {
+    var hardlinks = worker_mod.HardlinkSet.init(std.testing.allocator);
+    defer hardlinks.deinit();
+    var visited = worker_mod.VisitedSet.init(std.testing.allocator);
+    defer visited.deinit();
+
+    {
+        fail_spawn.budget.store(0, .monotonic);
+        var q = queue_mod.WorkQueue.init(std.testing.allocator);
+        defer q.deinit();
+        var ctx = testWorkerContext(&q, &hardlinks, &visited);
+        var threads: [1]std.Thread = undefined;
+        try std.testing.expectError(error.SystemResources, startWorkers(threads[0..], &q, &ctx, fail_spawn.spawn));
+    }
+
+    fail_spawn.budget.store(2, .monotonic);
+    fail_spawn.entered.store(0, .monotonic);
+    fail_spawn.live.store(0, .monotonic);
+
+    var q = queue_mod.WorkQueue.init(std.testing.allocator);
+    defer q.deinit();
+    var ctx = testWorkerContext(&q, &hardlinks, &visited);
+    var threads: [4]std.Thread = undefined;
+    errdefer if (fail_spawn.live.load(.acquire) != 0) {
+        q.close();
+        for (threads[0..2]) |t| t.join();
+    };
+
+    try std.testing.expectError(error.SystemResources, startWorkers(threads[0..], &q, &ctx, fail_spawn.spawn));
+    try std.testing.expectEqual(@as(u32, 2), fail_spawn.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), fail_spawn.live.load(.acquire));
 }
