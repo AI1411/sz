@@ -84,7 +84,7 @@ sz -i /home/user
 | `--save <PATH>` | スキャン結果を JSON スナップショットとして保存 |
 | `--apparent` | ディスク使用量ではなく見かけ上のサイズ (`st_size`) を使用 |
 | `--older <Nd>` | N 日より古いエントリのみ表示 (例: `30d`) |
-| `--assert-max <SZ>` | 合計サイズが SIZE を超えたら exit 1 (例: `500MB`) |
+| `--assert-max <SZ>` | フィルタ後の合計サイズが SIZE を超えたら exit 1 (例: `500MB`) |
 | `--compare <PATH>` | 保存済み JSON スナップショットと比較 |
 | `-1, --one-level` | 1 階層のみ表示 (`--depth 1` と同等) |
 | `-i, --interactive` | インタラクティブ TUI モードを起動 |
@@ -108,6 +108,8 @@ sz -i /home/user
 ターミナルをリサイズすると自動的に再描画されます (SIGWINCH 対応)。
 
 ## フィルタ例
+
+`--exclude` / `--only` / `--min` / `--max` / `--older` / `--preset` で除外したエントリは、合計サイズ・ファイル数・ディレクトリ数・割合バー・`--assert-max` に含まれません。残したディレクトリの直下にあるファイルは合計に残ります。
 
 ```sh
 # 100MB 以上のディレクトリのみ表示
