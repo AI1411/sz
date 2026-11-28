@@ -19,9 +19,30 @@ var termios_saved = std.atomic.Value(bool).init(false);
 /// raw モードへ入ったあとか。復元は一度だけ行う。
 var terminal_active = std.atomic.Value(bool).init(false);
 
+/// 端末が無い `-i` を走査前に断るときのメッセージ。
+pub const interactive_requires_terminal_message = "sz: --interactive requires a terminal\n";
+
+/// stdin と stdout が両方端末のときだけ TUI を起動できる。
+/// どちらかがパイプやファイルだと tcgetattr は失敗する。
+pub fn terminalAvailable() bool {
+    return interactiveTerminalReady(posix.isatty(STDIN_FD), posix.isatty(STDOUT_FD));
+}
+
+fn interactiveTerminalReady(stdin_is_tty: bool, stdout_is_tty: bool) bool {
+    return stdin_is_tty and stdout_is_tty;
+}
+
+test "interactive mode requires a terminal on both stdin and stdout" {
+    try std.testing.expect(interactiveTerminalReady(true, true));
+    try std.testing.expect(!interactiveTerminalReady(false, true));
+    try std.testing.expect(!interactiveTerminalReady(true, false));
+    try std.testing.expect(!interactiveTerminalReady(false, false));
+}
+
 /// ターミナルを raw モードに切り替える。
 /// ISIG は無効のままにする。Ctrl-C はシグナルにならず 0x03 として届き、通常の終了経路で抜ける。
 fn enterRawMode() !void {
+    if (!terminalAvailable()) return error.NotATerminal;
     original_termios = try posix.tcgetattr(STDIN_FD);
     termios_saved.store(true, .release);
     // 端末を変える前に終了シグナルを捕まえる。ここから先に殺されても復元できる。

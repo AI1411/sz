@@ -146,6 +146,13 @@ pub fn main() !void {
         break :blk null;
     } else null;
 
+    // TUI は端末が無いと raw モードに入れない。走査してから tcgetattr が落ちると
+    // `error: Unexpected` になるので、スキャンの前に断る。
+    if (launchesTui(&parsed) and !tui.terminalAvailable()) {
+        std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
+        std.process.exit(1);
+    }
+
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     const result = try scanner.scan(allocator, parsed.path, .{
@@ -280,7 +287,13 @@ pub fn main() !void {
 
     // -i / --interactive: TUIモード
     if (parsed.interactive) {
-        try tui.run(allocator, &filtered_root, parsed.path);
+        tui.run(allocator, &filtered_root, parsed.path) catch |err| switch (err) {
+            error.NotATerminal => {
+                std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
         exitIfScanIncomplete(result);
         return;
     }
@@ -305,6 +318,16 @@ pub fn main() !void {
 
 fn scanIsIncomplete(result: types.ScanResult) bool {
     return result.perm_errors > 0 or result.skip_errors > 0;
+}
+
+/// `--json` など TUI より前に終了する出力では、端末がなくても `-i` を要求しない。
+fn launchesTui(parsed: *const args_mod.Args) bool {
+    if (!parsed.interactive) return false;
+    if (parsed.assert_max_str != null) return false;
+    if (parsed.compare_path != null) return false;
+    if (parsed.save_path != null) return false;
+    if (parsed.json or parsed.csv) return false;
+    return true;
 }
 
 fn exitIfScanIncomplete(result: types.ScanResult) void {
