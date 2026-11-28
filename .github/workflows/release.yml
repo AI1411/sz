@@ -59,6 +59,16 @@ jobs:
             echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
             exit 1
           fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
+            exit 1
+          fi
           echo "verified ${tag} at ${head_commit}"
 
       - name: Install Zig
@@ -126,6 +136,16 @@ jobs:
           head_commit="$(git rev-parse HEAD)"
           if [ "$tag_commit" != "$head_commit" ]; then
             echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
+            exit 1
+          fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
             exit 1
           fi
           echo "verified ${tag} at ${head_commit}"
@@ -198,6 +218,16 @@ jobs:
           head_commit="$(git rev-parse HEAD)"
           if [ "$tag_commit" != "$head_commit" ]; then
             echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
+            exit 1
+          fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
             exit 1
           fi
           echo "verified ${tag} at ${head_commit}"
