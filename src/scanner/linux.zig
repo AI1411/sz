@@ -19,8 +19,21 @@ pub const ScanOptions = struct {
 };
 
 const InodeKey = u128;
+
+/// dev_t は macOS で符号付き (i32)、Linux で符号なし (u64) のため、
+/// 符号付きは i64 へ符号拡張してからビットを保ち、符号なしはそのまま u64 にする。
+fn devToU64(dev: posix.dev_t) u64 {
+    return switch (@typeInfo(posix.dev_t)) {
+        .int => |info| switch (info.signedness) {
+            .signed => @bitCast(@as(i64, dev)),
+            .unsigned => @as(u64, dev),
+        },
+        else => @compileError("posix.dev_t is not an integer"),
+    };
+}
+
 fn inodeKey(dev: posix.dev_t, ino: posix.ino_t) InodeKey {
-    const dev64: u64 = @bitCast(@as(i64, dev));
+    const dev64: u64 = devToU64(dev);
     const ino64: u64 = @intCast(ino);
     return (@as(u128, dev64) << 64) | @as(u128, ino64);
 }

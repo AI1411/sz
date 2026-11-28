@@ -14,8 +14,39 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux
+          # macos-26 イメージの SDK では Zig 0.15 が libSystem をリンクできないため固定
+          - os: macos-15
+            name: macos
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.15.2"
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src tests
+
+      - name: Build
+        run: zig build
+
+      - name: Test
+        run: zig build test
+
   build:
     name: Build ${{ matrix.target }}
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
