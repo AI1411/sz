@@ -25,7 +25,8 @@ pub const ScanNode = struct {
     remaining_children: std.atomic.Value(u32) = .{ .raw = 0 },
     /// 親ノードへの参照 (null = ルート)
     parent: ?*ScanNode = null,
-    /// ディレクトリの最終更新時刻 (Unix エポック秒)
+    /// 直下ファイルの最大更新時刻 (Unix エポック秒)。0 は未取得。
+    /// 子孫を含めた最大値は DirEntry へ変換するときに集計する。
     mtime: i64 = 0,
     /// ディレクトリへのシンボリックリンクとして到達したノード。
     /// 開くときはリンク先を辿る（no_follow だと最後の要素がリンクのため開けない）。
@@ -112,6 +113,12 @@ fn getStatMtime(stat: posix.Stat) i64 {
         return @intCast(stat.mtimespec.sec);
     }
     return 0;
+}
+
+/// ディレクトリ inode ではなく、ファイルの mtime を --older 用に残す。
+fn noteFileMtime(node: *ScanNode, stat: posix.Stat) void {
+    const mtime = getStatMtime(stat);
+    if (mtime > node.mtime) node.mtime = mtime;
 }
 
 /// dev_t は macOS で符号付き (i32)、Linux で符号なし (u64) のため、
@@ -240,6 +247,7 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
         recordScanError(ctx, node.path, name, err);
         return;
     };
+    noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
         const size: u64 = if (ctx.apparent)
             unsignedStatInt(os_stat.size)
@@ -281,12 +289,6 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
         return;
     };
     if (!ctx.cross_mount and dir_dev != ctx.root_dev) return;
-
-    // ディレクトリ自身の mtime を取得する
-    const dir_raw_stat = posix.fstat(dir.fd) catch null;
-    if (dir_raw_stat) |s| {
-        node.mtime = getStatMtime(s);
-    }
 
     // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
     const count_all_files = directorySelectsAllFiles(ctx, node);

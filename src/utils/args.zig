@@ -33,7 +33,7 @@ pub const Args = struct {
     save_path: ?[]const u8,
     /// --apparent: 見かけのサイズ (st_size) を使用する（デフォルト: ディスク使用量）
     apparent: bool,
-    /// --older <Nd>: N日以上前のエントリのみ表示（例: "30d"）
+    /// --older <Nd>: 配下ファイルの最大更新時刻が N 日より前のエントリのみ表示（例: "30d"）
     older_str: ?[]const u8,
     /// --assert-max <SIZE>: 指定サイズを超えた場合は exit 1 を返す
     assert_max_str: ?[]const u8,

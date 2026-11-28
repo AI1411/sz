@@ -42,7 +42,7 @@ const help_text =
     \\      --csv              Output result as CSV
     \\      --save <PATH>      Save scan result as JSON snapshot
     \\      --apparent         Use apparent size (st_size) instead of disk usage
-    \\      --older <Nd>       Show only entries older than N days (e.g. 30d)
+    \\      --older <Nd>       Show entries whose newest file is older than N days (e.g. 30d)
     \\      --assert-max <SZ>  Exit 1 if the filtered total exceeds SIZE (e.g. 500MB)
     \\      --compare <PATH>   Compare with saved JSON snapshot
     \\  -1, --one-level        Show only one level deep (equiv. to --depth 1)
@@ -363,13 +363,14 @@ fn filterTree(
             order_changed = true;
             continue;
         }
-        // --older: 日付フィルタ
-        if (!age_filter.matchOlder(child.mtime, now_sec, older_days)) {
+        // --older: 配下ファイルの最大 mtime で判定する。
+        // このディレクトリが新しくても、古い子孫は残す。
+        const sub = try filterTree(allocator, child, exclude_patterns, only_patterns, min_size, max_size, older_days, now_sec);
+        const self_old = age_filter.matchOlder(child.mtime, now_sec, older_days);
+        if (older_days != null and !self_old and sub.children.len == 0) {
             order_changed = true;
             continue;
         }
-
-        const sub = try filterTree(allocator, child, exclude_patterns, only_patterns, min_size, max_size, older_days, now_sec);
         if (aggregatesDiffer(sub, child.*)) order_changed = true;
         try filtered.append(allocator, sub);
     }
@@ -547,6 +548,46 @@ test "filterTree: older drops recent children from parent totals" {
     try std.testing.expectEqualStrings("old", filtered.children[0].nameSlice());
 }
 
+test "filterTree: older keeps old descendants when the parent is newer" {
+    const now: i64 = 1_700_000_000;
+    var old_child = fixtureEntry("oldchild", 400, 1, 0, &.{});
+    old_child.mtime = now - 40 * 86400;
+    var parent_children = [_]types.DirEntry{old_child};
+    var parent = fixtureEntry("parent", 5_400, 3, 1, &parent_children);
+    parent.mtime = now - 86400;
+    var root_children = [_]types.DirEntry{parent};
+    var root = fixtureEntry("root", 5_400, 3, 2, &root_children);
+
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const filtered = try filterAlloc(arena_inst.allocator(), &root, &.{}, null, null, 30, now);
+
+    try std.testing.expectEqual(@as(usize, 1), filtered.children.len);
+    try std.testing.expectEqualStrings("parent", filtered.children[0].nameSlice());
+    try std.testing.expectEqual(@as(usize, 1), filtered.children[0].children.len);
+    try std.testing.expectEqualStrings("oldchild", filtered.children[0].children[0].nameSlice());
+    try std.testing.expectEqual(@as(u64, 400), filtered.children[0].children[0].total_size);
+    // 残したディレクトリの直下ファイルは合計に残る。
+    try std.testing.expectEqual(@as(u64, 5_400), filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 3), filtered.file_count);
+}
+
+test "filterTree: unknown mtime is not treated as old" {
+    const now: i64 = 1_700_000_000;
+    var unknown = fixtureEntry("unknown", 100, 1, 0, &.{});
+    unknown.mtime = 0;
+    var root_children = [_]types.DirEntry{unknown};
+    var root = fixtureEntry("root", 100, 1, 1, &root_children);
+
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const filtered = try filterAlloc(arena_inst.allocator(), &root, &.{}, null, null, 30, now);
+
+    try std.testing.expectEqual(@as(usize, 0), filtered.children.len);
+    try std.testing.expectEqual(@as(u64, 0), filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 0), filtered.file_count);
+}
+
 test "filterTree: no filters keep aggregates and child order" {
     const a = fixtureEntry("a", 10, 1, 0, &.{});
     const b = fixtureEntry("b", 10, 1, 0, &.{});
@@ -673,4 +714,106 @@ test "only and media/logs presets aggregate matching files" {
     try std.testing.expectEqual(@as(usize, 1), keep_filtered.children.len);
     try std.testing.expectEqualStrings("keep", keep_filtered.children[0].nameSlice());
     try std.testing.expectEqual(@as(u64, 8), keep_filtered.children[0].total_size);
+}
+
+fn childNamed(entry: *const types.DirEntry, name: []const u8) ?*const types.DirEntry {
+    for (entry.children) |*child| {
+        if (std.mem.eql(u8, child.nameSlice(), name)) return child;
+    }
+    return null;
+}
+
+fn touchStamp(dir: std.fs.Dir, name: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try dir.realpath(name, &buf);
+    const result = try std.process.Child.run(.{
+        .allocator = std.testing.allocator,
+        .argv = &.{ "touch", "-t", "202001010000", path },
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    switch (result.term) {
+        .Exited => |code| if (code != 0) return error.TouchFailed,
+        else => return error.TouchFailed,
+    }
+}
+
+fn appendFile(dir: std.fs.Dir, name: []const u8, body: []const u8) !void {
+    const file = try dir.openFile(name, .{ .mode = .write_only });
+    defer file.close();
+    try file.seekFromEnd(0);
+    try file.writeAll(body);
+}
+
+// README: `--older 30d` は 30 日以上更新がないファイルを表示する。
+// ディレクトリの mtime は中のファイルを書き換えても変わらない。
+test "older judges by the newest file under the directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("fresh");
+    {
+        var fresh = try tmp.dir.openDir("fresh", .{});
+        defer fresh.close();
+        try writeTemp(fresh, "f", "x");
+    }
+    try touchStamp(tmp.dir, "fresh");
+    try touchStamp(tmp.dir, "fresh/f");
+    {
+        var fresh = try tmp.dir.openDir("fresh", .{});
+        defer fresh.close();
+        // ファイルだけ更新する。ディレクトリの mtime は 2020 のまま。
+        try appendFile(fresh, "f", "more");
+    }
+
+    try tmp.dir.makeDir("stale");
+    {
+        var stale = try tmp.dir.openDir("stale", .{});
+        defer stale.close();
+        try writeTemp(stale, "f", "old");
+    }
+    try touchStamp(tmp.dir, "stale");
+    try touchStamp(tmp.dir, "stale/f");
+
+    try tmp.dir.makePath("nested/oldsub");
+    {
+        var oldsub = try tmp.dir.openDir("nested/oldsub", .{});
+        defer oldsub.close();
+        try writeTemp(oldsub, "f", "ancient");
+    }
+    try touchStamp(tmp.dir, "nested/oldsub");
+    try touchStamp(tmp.dir, "nested/oldsub/f");
+    // 親ディレクトリに新しいファイルを置く。古い子ディレクトリは残す。
+    try writeTemp(tmp.dir, "nested/recent.txt", "new!");
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const alloc = arena_inst.allocator();
+    const scanned = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 2,
+    });
+
+    const now: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
+    const fresh_entry = childNamed(&scanned.root, "fresh") orelse return error.MissingFresh;
+    const stale_entry = childNamed(&scanned.root, "stale") orelse return error.MissingStale;
+    // ディレクトリ inode は 2020 年のままなので、ファイルの mtime でなければここが失敗する。
+    try std.testing.expect(fresh_entry.mtime > now - 86400);
+    try std.testing.expect(stale_entry.mtime < now - 30 * 86400);
+
+    const filtered = try filterTree(alloc, &scanned.root, &.{}, &.{}, null, null, 30, now);
+    try std.testing.expect(childNamed(&filtered, "fresh") == null);
+    const stale_kept = childNamed(&filtered, "stale") orelse return error.MissingStale;
+    try std.testing.expectEqual(@as(u64, 3), stale_kept.total_size);
+    try std.testing.expectEqual(@as(u32, 1), stale_kept.file_count);
+
+    const nested = childNamed(&filtered, "nested") orelse return error.MissingNested;
+    const oldsub = childNamed(nested, "oldsub") orelse return error.MissingOldSub;
+    try std.testing.expectEqual(@as(u64, 7), oldsub.total_size);
+    // fresh (5) は落ち、stale (3) と nested の recent.txt (4) + ancient (7) が残る。
+    try std.testing.expectEqual(@as(u64, 14), filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 3), filtered.file_count);
 }
