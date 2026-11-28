@@ -4,6 +4,7 @@
 const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
+const term_safe = @import("term_safe");
 
 pub const FlatOptions = struct {
     /// 表示する最大エントリ数（デフォルト: 10）
@@ -56,7 +57,9 @@ pub fn render(
     for (list.items[0..show_count]) |entry| {
         var size_buf: [16]u8 = undefined;
         const size_str = size_fmt.fmt(&size_buf, entry.size);
-        try writer.print("  {s:>7}  {s}/\n", .{ size_str, entry.path });
+        try writer.print("  {s:>7}  ", .{size_str});
+        try term_safe.write(writer, entry.path);
+        try writer.writeAll("/\n");
     }
 
     try writer.print("\n  Showing top {d} of {d} dirs (--top N to change)\n", .{
@@ -161,4 +164,23 @@ test "flat render: nested directories appear with path" {
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "./outer/inner/"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "Showing top 2 of 2"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "5ms"));
+}
+
+test "flat render: control characters in directory names are visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(".", 10, &children);
+
+    var buf: [1024]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    try render(fbs.writer(), arena.allocator(), &root, .{ .top = 10 }, 0);
+    const out = fbs.getWritten();
+    try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "./esc?[31mRED?[2Jx/"));
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
 }

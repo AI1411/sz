@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types");
+const term_safe = @import("term_safe");
 
 /// CSV 出力オプション
 pub const CsvOptions = struct {
@@ -10,6 +11,7 @@ pub const CsvOptions = struct {
 /// DirEntry ツリーを CSV 形式で writer に出力する。
 /// フォーマット: path,size_bytes,files,dirs,percentage
 /// パスは RFC 4180 でクォートし、表計算ソフトが数式とみなす先頭文字は無害化する。
+/// 端末に書く前に 0x00-0x1F と 0x7F を `?` に置換する。
 pub fn render(
     writer: anytype,
     allocator: std.mem.Allocator,
@@ -60,8 +62,9 @@ fn joinChildPath(allocator: std.mem.Allocator, parent_path: []const u8, name: []
     return std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent_path, name });
 }
 
-/// カンマ・引用符・改行を含むフィールドを RFC 4180 でクォートする。
-/// 先頭が `=` `+` `-` `@` タブ CR の値は `'` を付け、表計算ソフトの数式として実行されないようにする。
+/// カンマ・引用符を含むフィールドを RFC 4180 でクォートする。
+/// 制御文字は先に `?` へ置換する。先頭が `=` `+` `-` `@` の値は `'` を付け、
+/// 表計算ソフトの数式として実行されないようにする。
 fn writeCsvField(writer: anytype, field: []const u8) !void {
     const guard = formulaPrefix(field);
     const quote = fieldNeedsQuotes(field);
@@ -69,30 +72,35 @@ fn writeCsvField(writer: anytype, field: []const u8) !void {
     if (guard) try writer.writeByte('\'');
     if (quote) {
         for (field) |byte| {
-            if (byte == '"') {
+            const shown = displayByte(byte);
+            if (shown == '"') {
                 try writer.writeAll("\"\"");
             } else {
-                try writer.writeByte(byte);
+                try writer.writeByte(shown);
             }
         }
         try writer.writeByte('"');
     } else {
-        try writer.writeAll(field);
+        try term_safe.write(writer, field);
     }
+}
+
+fn displayByte(byte: u8) u8 {
+    return if (term_safe.isControl(byte)) '?' else byte;
 }
 
 fn formulaPrefix(field: []const u8) bool {
     if (field.len == 0) return false;
-    return switch (field[0]) {
-        '=', '+', '-', '@', '\t', '\r' => true,
+    return switch (displayByte(field[0])) {
+        '=', '+', '-', '@' => true,
         else => false,
     };
 }
 
 fn fieldNeedsQuotes(field: []const u8) bool {
     for (field) |byte| {
-        switch (byte) {
-            ',', '"', '\r', '\n' => return true,
+        switch (displayByte(byte)) {
+            ',', '"' => return true,
             else => {},
         }
     }
@@ -203,7 +211,7 @@ fn testEntry(name: []const u8, size: u64, files: u32, dirs: u32, children: []typ
     };
 }
 
-test "render: quotes commas, quotes, and newlines so each row stays five columns" {
+test "render: quotes commas and quotes, and replaces control characters" {
     const leaf_name = "d,e";
     const leaf = testEntry(leaf_name, 4, 1, 0, &.{});
     var leaf_children = [_]types.DirEntry{leaf};
@@ -233,8 +241,7 @@ test "render: quotes commas, quotes, and newlines so each row stays five columns
         \\path,size_bytes,files,dirs,percentage
         \\"./b,c",10,3,1,0.0
         \\"./b,c/d,e",4,1,0,0.0
-        \\"./nl
-        \\line2",5,1,0,0.0
+        \\./nl?line2,5,1,0,0.0
         \\"./say""hi",6,1,0,0.0
         \\"./""hi",8,1,0,0.0
         \\./plain,1,2,0,0.0
@@ -290,11 +297,11 @@ test "render: neutralizes fields that spreadsheets would treat as formulas" {
         },
         .{
             .root_path = "\t=cmd",
-            .csv = "path,size_bytes,files,dirs,percentage\n'\t=cmd/a,1,2,0,0.0\n\"'\t=cmd/a\"\"b,c\",3,4,0,0.0\n",
+            .csv = "path,size_bytes,files,dirs,percentage\n?=cmd/a,1,2,0,0.0\n\"?=cmd/a\"\"b,c\",3,4,0,0.0\n",
         },
         .{
             .root_path = "\r=cmd",
-            .csv = "path,size_bytes,files,dirs,percentage\n\"'\r=cmd/a\",1,2,0,0.0\n\"'\r=cmd/a\"\"b,c\",3,4,0,0.0\n",
+            .csv = "path,size_bytes,files,dirs,percentage\n?=cmd/a,1,2,0,0.0\n\"?=cmd/a\"\"b,c\",3,4,0,0.0\n",
         },
     };
 
@@ -320,4 +327,20 @@ test "render: writes a path longer than the old 4096-byte buffer" {
     try std.testing.expect(buf.items.len > 4096);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, name) != null);
     try std.testing.expect(std.mem.endsWith(u8, buf.items, ",1,1,0,0.0\n"));
+}
+
+test "render: replaces terminal control characters in directory names" {
+    const hostile = "esc\x1b[31mRED\x1b[2J\x7fx";
+    const child = testEntry(hostile, 1, 1, 0, &.{});
+    var children = [_]types.DirEntry{child};
+    const root = testEntry("root", 0, 0, 0, &children);
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
+
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "./esc?[31mRED?[2J?x") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x7f) == null);
 }

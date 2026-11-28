@@ -1,4 +1,5 @@
 const std = @import("std");
+const term_safe = @import("term_safe");
 const posix = std.posix;
 const types = @import("types.zig");
 
@@ -123,10 +124,11 @@ fn scanDirRecursive(
                         const key = inodeKey(child_stat.dev, child_stat.ino);
                         if (visited.contains(key)) {
                             var warn_buf: [512]u8 = undefined;
-                            const warn_msg = std.fmt.bufPrint(
+                            const warn_msg = term_safe.frame(
                                 &warn_buf,
-                                "sz: warning: symbolic link loop detected at '{s}'\n",
-                                .{entry.name},
+                                "sz: warning: symbolic link loop detected at '",
+                                entry.name,
+                                "'\n",
                             ) catch "sz: warning: symlink loop detected\n";
                             std.fs.File.stderr().writeAll(warn_msg) catch {};
                             continue;
@@ -152,10 +154,11 @@ fn scanDirRecursive(
                 }) catch |err| switch (err) {
                     error.AccessDenied => {
                         var warn_buf: [512]u8 = undefined;
-                        const warn_msg = std.fmt.bufPrint(
+                        const warn_msg = term_safe.frame(
                             &warn_buf,
-                            "sz: warning: cannot access '{s}': permission denied\n",
-                            .{entry.name},
+                            "sz: warning: cannot access '",
+                            entry.name,
+                            "': permission denied\n",
                         ) catch "sz: warning: permission denied\n";
                         std.fs.File.stderr().writeAll(warn_msg) catch {};
                         perm_errors.* += 1;

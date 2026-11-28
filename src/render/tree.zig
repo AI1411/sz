@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const bar = @import("bar");
+const term_safe = @import("term_safe");
 
 pub const RenderOptions = struct {
     /// 表示する最大深さ（デフォルト: 3）
@@ -34,7 +35,9 @@ pub fn render(
     // ルートエントリを表示（コネクタなし）
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, root.total_size);
-    try writer.print("  {s:>7}  {s}\n", .{ size_str, root.nameSlice() });
+    try writer.print("  {s:>7}  ", .{size_str});
+    try term_safe.write(writer, root.nameSlice());
+    try writer.writeByte('\n');
 
     // 子エントリを再帰的に表示
     // prefix_buf: 各深さのインデントを蓄積するバッファ（最大深さ255 × 最大6バイト = 1530バイト）
@@ -65,12 +68,13 @@ fn renderEntry(
     else
         0.0;
 
-    try writer.print("  {s}{s}{s:>7}  {s}  ", .{
+    try writer.print("  {s}{s}{s:>7}  ", .{
         prefix,
         connector,
         size_str,
-        entry.nameSlice(),
     });
+    try term_safe.write(writer, entry.nameSlice());
+    try writer.writeAll("  ");
     try bar.draw(writer, ratio, opts.bar_width);
     try writer.writeByte('\n');
 }
@@ -241,6 +245,25 @@ test "render: others aggregate size is correct" {
     // others = 300 + 200 = 500 bytes
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "500 B"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "(2 others)"));
+}
+
+test "render: control characters in directory names are visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(hostile, 10, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 3, .top = 10, .color = false, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    const safe = "esc?[31mRED?[2Jx";
+    const first = std.mem.indexOf(u8, out, safe) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, out, first + safe.len, safe) != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x7f) == null);
 }
 
 test "render: footer contains file/dir counts and scan time" {
