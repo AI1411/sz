@@ -1,4 +1,5 @@
 # version と sha256 は .github/workflows/release.yml がリリース時に成果物へ合わせる。
+# バージョンの正は build.zig.zon の .version。タグがそれと違うリリースは失敗する。
 class Sz < Formula
   desc "Fast directory size visualizer with TUI mode"
   homepage "https://github.com/AI1411/sz"

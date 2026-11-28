@@ -1,4 +1,5 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -77,6 +78,11 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("error_text", error_text_mod);
     exe_mod.addImport("jobs", jobs_mod);
 
+    // バージョンの正は build.zig.zon の .version。本体とテストへ同じ値を渡す。
+    const version_options = b.addOptions();
+    version_options.addOption([]const u8, "version", manifest.version);
+    exe_mod.addOptions("build_options", version_options);
+
     const exe = b.addExecutable(.{
         .name = "sz",
         .root_module = exe_mod,
@@ -113,6 +119,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("ansi", ansi_mod);
     test_mod.addImport("error_text", error_text_mod);
     test_mod.addImport("jobs", jobs_mod);
+    test_mod.addOptions("build_options", version_options);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -293,6 +300,19 @@ pub fn build(b: *std.Build) void {
     const color_output_tests = b.addTest(.{ .root_module = color_output_test_mod });
     const run_color_output_tests = b.addRunArtifact(color_output_tests);
 
+    // --version が build.zig.zon の version を出すことの回帰テスト。
+    const version_cli_options = b.addOptions();
+    version_cli_options.addOption([]const u8, "version", manifest.version);
+    version_cli_options.addOptionPath("sz_exe", exe.getEmittedBin());
+    const version_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/version_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    version_test_mod.addOptions("build_options", version_cli_options);
+    const version_tests = b.addTest(.{ .root_module = version_test_mod });
+    const run_version_tests = b.addRunArtifact(version_tests);
+
     // filter/pattern.zig テスト
     const filter_pattern_test_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
@@ -466,6 +486,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_access_error_tests.step);
     test_step.dependOn(&run_option_conflict_tests.step);
     test_step.dependOn(&run_color_output_tests.step);
+    test_step.dependOn(&run_version_tests.step);
 
     // ─── ベンチマーク ─────────────────────────────────────────────────────────
     const bench_step = b.step("bench", "Run benchmark tests");

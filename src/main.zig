@@ -16,6 +16,7 @@ const snapshot = @import("snapshot");
 const term_safe = @import("term_safe");
 const error_text = @import("error_text");
 const ansi = @import("ansi");
+const build_options = @import("build_options");
 
 /// TUI が raw モードのまま落ちると端末が壊れる。先に戻してから通常の panic 表示へ進む。
 pub const panic = std.debug.FullPanic(panicRestoreTerminal);
@@ -24,8 +25,6 @@ fn panicRestoreTerminal(msg: []const u8, first_trace_addr: ?usize) noreturn {
     tui.restoreTerminal();
     std.debug.defaultPanic(msg, first_trace_addr);
 }
-
-const version_str = "0.1.2";
 
 const help_text =
     \\sz - directory size visualizer
@@ -136,7 +135,10 @@ fn run() !void {
     }
 
     if (parsed.version) {
-        try std.fs.File.stdout().writeAll("sz " ++ version_str ++ "\n");
+        const out = std.fs.File.stdout();
+        try out.writeAll("sz ");
+        try out.writeAll(build_options.version);
+        try out.writeAll("\n");
         return;
     }
 
