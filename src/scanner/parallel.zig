@@ -23,6 +23,9 @@ pub const ScanOptions = struct {
     /// --only / media / logs。空なら全ファイルを集計する。
     /// ファイル名は大文字小文字を区別しない。ディレクトリ名が一致したときは中身を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    /// --exclude / --preset dev。一致したディレクトリは走査しない。
+    /// そのサイズ・件数・配下ファイルの更新時刻は合計に含めない。
+    exclude_patterns: []const []const u8 = &.{},
 };
 
 fn sizeDescending(_: void, a: types.DirEntry, b: types.DirEntry) bool {
@@ -202,6 +205,7 @@ pub fn scan(
         .cross_mount = options.cross_mount,
         .apparent = options.apparent,
         .only_patterns = options.only_patterns,
+        .exclude_patterns = options.exclude_patterns,
         .hardlinks = &hardlinks,
         .visited = &visited,
     };
@@ -795,4 +799,192 @@ test "spawn failure joins workers already started" {
     try std.testing.expectError(error.SystemResources, startWorkers(threads[0..], &q, &ctx, fail_spawn.spawn));
     try std.testing.expectEqual(@as(u32, 2), fail_spawn.entered.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), fail_spawn.live.load(.acquire));
+}
+
+// Issue #91: --exclude に一致するディレクトリは開かない。
+// 除外しなければ node_modules/noaccess で perm_errors が立つ。
+test "scan: exclude_patterns does not walk matching directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile("keep.txt", .{});
+        defer f.close();
+        try f.writeAll("KEEP"); // 4
+    }
+    {
+        const f = try tmp.dir.createFile("app.log", .{});
+        defer f.close();
+        try f.writeAll("logdata!"); // 8。ファイル名は除外しない
+    }
+    try tmp.dir.makePath("foo.log");
+    {
+        var dir = try tmp.dir.openDir("foo.log", .{});
+        defer dir.close();
+        const f = try dir.createFile("data", .{});
+        defer f.close();
+        try f.writeAll("DIRDATA!"); // 8。ディレクトリ名は除外する
+    }
+    try tmp.dir.makePath("cache");
+    {
+        var dir = try tmp.dir.openDir("cache", .{});
+        defer dir.close();
+        const f = try dir.createFile("blob", .{});
+        defer f.close();
+        try f.writeAll("12"); // 2。cache-* には一致しない
+    }
+    try tmp.dir.makePath("cache-old");
+    {
+        var dir = try tmp.dir.openDir("cache-old", .{});
+        defer dir.close();
+        const f = try dir.createFile("blob", .{});
+        defer f.close();
+        try f.writeAll("abcdef"); // 6
+    }
+    try tmp.dir.makePath("src/vendor/node_modules/noaccess");
+    try tmp.dir.makePath("src/vendor/node_modules_keep");
+    {
+        var src = try tmp.dir.openDir("src", .{});
+        defer src.close();
+        const f = try src.createFile("main.zig", .{});
+        defer f.close();
+        try f.writeAll("code"); // 4
+    }
+    {
+        var vendor = try tmp.dir.openDir("src/vendor", .{});
+        defer vendor.close();
+        const f = try vendor.createFile("lib.zig", .{});
+        defer f.close();
+        try f.writeAll("zz"); // 2
+    }
+    {
+        var nm = try tmp.dir.openDir("src/vendor/node_modules", .{});
+        defer nm.close();
+        const f = try nm.createFile("index.js", .{});
+        defer f.close();
+        try f.writeAll("x" ** 100);
+    }
+    {
+        var denied_dir = try tmp.dir.openDir("src/vendor/node_modules/noaccess", .{});
+        defer denied_dir.close();
+        const f = try denied_dir.createFile("hidden.txt", .{});
+        defer f.close();
+        try f.writeAll("secret!!");
+    }
+    {
+        var keep = try tmp.dir.openDir("src/vendor/node_modules_keep", .{});
+        defer keep.close();
+        const f = try keep.createFile("ok.txt", .{});
+        defer f.close();
+        try f.writeAll("YES"); // 3
+    }
+
+    var denied_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const denied_path = try tmp.dir.realpath("src/vendor/node_modules/noaccess", &denied_buf);
+    try posix.fchmodat(posix.AT.FDCWD, denied_path, 0o000, 0);
+    defer posix.fchmodat(posix.AT.FDCWD, denied_path, 0o755, 0) catch {};
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const walked = try scan(arena.allocator(), path, .{ .apparent = true, .jobs = 4 });
+    try std.testing.expectEqual(@as(u32, 1), walked.perm_errors);
+    try std.testing.expectEqual(@as(u64, 137), walked.root.total_size);
+    const walked_src = childByName(walked.root, "src") orelse return error.TestExpectedEqual;
+    const walked_vendor = childByName(walked_src, "vendor") orelse return error.TestExpectedEqual;
+    try std.testing.expect(childByName(walked_vendor, "node_modules") != null);
+
+    const exclude = [_][]const u8{ "node_modules", "cache-*", "*.log" };
+    const result = try scan(arena.allocator(), path, .{
+        .apparent = true,
+        .jobs = 4,
+        .exclude_patterns = &exclude,
+    });
+    try std.testing.expectEqual(@as(u32, 0), result.perm_errors);
+    try std.testing.expectEqual(@as(u32, 0), result.skip_errors);
+    // keep 4 + app.log 8 + cache 2 + main.zig 4 + lib.zig 2 + ok.txt 3。
+    try std.testing.expectEqual(@as(u64, 23), result.root.total_size);
+    try std.testing.expectEqual(@as(u32, 6), result.root.file_count);
+    try std.testing.expectEqual(@as(u32, 4), result.root.dir_count);
+    try std.testing.expect(childByName(result.root, "foo.log") == null);
+    try std.testing.expect(childByName(result.root, "cache-old") == null);
+    const cache = childByName(result.root, "cache") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 2), cache.total_size);
+    const src = childByName(result.root, "src") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 9), src.total_size);
+    const vendor = childByName(src, "vendor") orelse return error.TestExpectedEqual;
+    try std.testing.expect(childByName(vendor, "node_modules") == null);
+    const kept = childByName(vendor, "node_modules_keep") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 3), kept.total_size);
+}
+
+test "scan: exclude_patterns does not follow a matching directory symlink" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("real");
+    {
+        var real = try tmp.dir.openDir("real", .{});
+        defer real.close();
+        const f = try real.createFile("file", .{});
+        defer f.close();
+        try f.writeAll("hello!"); // 6
+    }
+    try tmp.dir.makePath("rootscan");
+    {
+        var root = try tmp.dir.openDir("rootscan", .{});
+        defer root.close();
+        const f = try root.createFile("keep.txt", .{});
+        defer f.close();
+        try f.writeAll("ab"); // 2
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real_path = try tmp.dir.realpath("real", &real_buf);
+        try root.symLink(real_path, "linkdir", .{ .is_directory = true });
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath("rootscan", &path_buf);
+    const exclude = [_][]const u8{"linkdir"};
+    const result = try scan(arena.allocator(), path, .{
+        .apparent = true,
+        .jobs = 2,
+        .follow_symlinks = true,
+        .exclude_patterns = &exclude,
+    });
+    try std.testing.expectEqual(@as(u64, 2), result.root.total_size);
+    try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
+    try std.testing.expectEqual(@as(u32, 0), result.root.dir_count);
+    try std.testing.expect(childByName(result.root, "linkdir") == null);
+    try std.testing.expectEqual(@as(u32, 0), result.skip_errors);
+}
+
+test "scan: exclude_patterns does not skip the root directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("node_modules");
+    {
+        var nm = try tmp.dir.openDir("node_modules", .{});
+        defer nm.close();
+        const f = try nm.createFile("pkg.js", .{});
+        defer f.close();
+        try f.writeAll("abc"); // 3
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath("node_modules", &path_buf);
+    const exclude = [_][]const u8{"node_modules"};
+    const result = try scan(arena.allocator(), path, .{
+        .apparent = true,
+        .exclude_patterns = &exclude,
+    });
+    try std.testing.expectEqual(@as(u64, 3), result.root.total_size);
+    try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
+    try std.testing.expectEqual(@as(usize, 0), result.root.children.len);
 }
