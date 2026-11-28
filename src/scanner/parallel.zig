@@ -1,6 +1,6 @@
 /// parallel.zig - 並列スキャンエンジン (Issue #18-19)
 ///
-/// CPUコア数に応じたスレッドプールでディレクトリを並列スキャンする。
+/// 既定では min(CPU コア数, 8) のスレッドプールでディレクトリを並列スキャンする。
 /// サイズ集計は atomic 操作を使用してスレッドセーフに行う。
 /// スキャン完了後にサイズを伝播し、DirEntry ツリーを構築する。
 const std = @import("std");
@@ -15,7 +15,7 @@ pub const ScanOptions = struct {
     follow_symlinks: bool = false,
     /// マウントポイントを越えてスキャンするか（デフォルト: 越えない）
     cross_mount: bool = false,
-    /// 並列ワーカー数。null = CPU コア数（自動）。
+    /// 並列ワーカー数。null = min(CPU コア数, jobs_limit.default_jobs_limit)。
     /// 指定値は 1 以上、min(CPU 数 * 4, jobs_limit.max_jobs) 以下に収める。
     jobs: ?u32 = null,
     /// true = ファイルサイズ(st_size)を使用、false = ディスク使用量(st_blocks × 512)
@@ -93,22 +93,9 @@ fn buildDirEntry(
     };
 }
 
-/// ScanNode ツリーを再帰的に解放する。
-fn freeScanNodes(allocator: std.mem.Allocator, node: *worker_mod.ScanNode) void {
-    node.children_mutex.lock();
-    const children = node.children.items;
-    node.children_mutex.unlock();
-    for (children) |child| {
-        freeScanNodes(allocator, child);
-        allocator.free(child.path);
-        allocator.free(child.name);
-        allocator.destroy(child);
-    }
-    node.children.deinit(allocator);
-}
-
+/// ルートの名前とノードだけを解放する。
+/// 子ノードはワーカーごとのアリーナが持ち、スキャン終了時にまとめて捨てる。
 fn releaseRoot(allocator: std.mem.Allocator, root_node: *worker_mod.ScanNode) void {
-    freeScanNodes(allocator, root_node);
     allocator.free(root_node.path);
     allocator.free(root_node.name);
     allocator.destroy(root_node);
@@ -153,7 +140,7 @@ fn startWorkers(
 }
 
 /// 指定パスのディレクトリを並列スキャンする。
-/// CPUコア数分のワーカースレッドを起動し、結果を DirEntry ツリーとして返す。
+/// 既定では min(CPU コア数, 8) のワーカーを起動し、結果を DirEntry ツリーとして返す。
 pub fn scan(
     allocator: std.mem.Allocator,
     path: []const u8,
@@ -176,15 +163,23 @@ pub fn scan(
     const root_name_copy = try allocator.dupe(u8, root_name);
     const root_node = try allocator.create(worker_mod.ScanNode);
     root_node.* = .{ .name = root_name_copy, .path = root_path };
+    defer releaseRoot(allocator, root_node);
 
-    // ワーカーは並列に allocator を使うため、呼び出し側の allocator (Arena 等) を
-    // ミューテックスで包む。キューも同じ allocator を共有するので同様に包む。
+    // キューと inode 集合だけが共有アロケータを使う。
+    // ディレクトリノードはワーカーごとのアリーナに置き、全確保を直列化しない。
     var ts_allocator = std.heap.ThreadSafeAllocator{ .child_allocator = allocator };
     const shared_allocator = ts_allocator.allocator();
 
     // WorkQueue を初期化してルートをエンキュー
     var q = queue_mod.WorkQueue.init(shared_allocator);
     defer q.deinit();
+    defer {
+        q.close();
+        while (q.dequeue()) |item| {
+            if (item.dir) |dir| closeWorkDir(dir);
+            q.finishWorker();
+        }
+    }
     try q.enqueue(.{ .path = root_path, .context = root_node, .dir = root_dir });
     root_handed_off = true;
 
@@ -211,14 +206,24 @@ pub fn scan(
         .visited = &visited,
     };
 
-    // ワーカー数: 未指定なら CPU コア数。指定値は上限でクランプする。
+    // ワーカー数: 未指定なら min(CPU コア数, 8)。指定値は上限でクランプする。
     const thread_count = jobs_limit.resolveThreadCount(options.jobs);
+
+    const arenas = try allocator.alloc(std.heap.ArenaAllocator, thread_count);
+    defer allocator.free(arenas);
+    const thread_allocs = try allocator.alloc(std.mem.Allocator, thread_count);
+    defer allocator.free(thread_allocs);
+    for (arenas, thread_allocs) |*arena, *slot| {
+        arena.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        slot.* = arena.allocator();
+    }
+    defer for (arenas) |*arena| arena.deinit();
+    ctx.thread_allocators = thread_allocs;
 
     const threads = try allocator.alloc(std.Thread, thread_count);
     defer allocator.free(threads);
     const started = startWorkers(threads, &q, &ctx, spawnScanWorker) catch |err| {
-        // startWorkers が起動済みスレッドを join したあとでツリーを解放する。
-        releaseRoot(allocator, root_node);
+        // startWorkers が起動済みスレッドを join する。ノードはアリーナの defer が捨てる。
         std.debug.print("error: failed to start worker threads: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -234,9 +239,6 @@ pub fn scan(
     const root_entry = try buildDirEntry(allocator, root_node);
     const perm_errors = ctx.perm_errors.load(.monotonic);
     const skip_errors = ctx.skip_errors.load(.monotonic);
-
-    // ScanNode ツリーを解放
-    releaseRoot(allocator, root_node);
 
     return types.ScanResult{
         .root = root_entry,
@@ -686,7 +688,17 @@ test "clampJobs bounds an explicit worker count" {
     try std.testing.expectEqual(jobs_limit.clampJobs(4), @min(@as(u32, 4), jobs_limit.jobsCap()));
     const auto = jobs_limit.resolveThreadCount(null);
     try std.testing.expect(auto >= 1);
-    try std.testing.expect(auto <= jobs_limit.max_jobs);
+    try std.testing.expect(auto <= jobs_limit.default_jobs_limit);
+    try std.testing.expectEqual(@as(u32, 1), jobs_limit.defaultThreadCount(0));
+    try std.testing.expectEqual(@as(u32, 1), jobs_limit.defaultThreadCount(1));
+    try std.testing.expectEqual(@as(u32, 8), jobs_limit.defaultThreadCount(8));
+    try std.testing.expectEqual(@as(u32, 8), jobs_limit.defaultThreadCount(16));
+    try std.testing.expectEqual(@as(u32, 8), jobs_limit.defaultThreadCount(64));
+    // 明示の -j は既定の 8 より大きくできる（ハードキャップまで）。
+    if (jobs_limit.jobsCap() > jobs_limit.default_jobs_limit) {
+        const above = jobs_limit.default_jobs_limit + 1;
+        try std.testing.expectEqual(@as(usize, above), jobs_limit.resolveThreadCount(above));
+    }
     try std.testing.expectEqual(@as(usize, jobs_limit.clampJobs(200000)), jobs_limit.resolveThreadCount(200000));
 }
 
