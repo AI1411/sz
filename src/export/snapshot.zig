@@ -267,6 +267,9 @@ fn parseStringArray(allocator: std.mem.Allocator, val: std.json.Value) ![]const 
 
 /// スキャン結果を JSON スナップショットファイルとして保存する。
 /// `save_path` が "-" の場合は stdout へ出力する。
+/// ファイルへ書くときは同じディレクトリの一時ファイルへ排他作成し、
+/// 成功したときだけ `rename` で置き換える。保存先がシンボリックリンクでも
+/// リンク先は上書きせず、リンク自体を置き換える。
 pub fn save(
     allocator: std.mem.Allocator,
     root: *const types.DirEntry,
@@ -293,9 +296,15 @@ pub fn save(
     defer out.deinit(allocator);
     try json_export.render(out.writer(allocator), allocator, root, opts);
 
-    const file = try std.fs.cwd().createFile(save_path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(out.items);
+    // createFile はリンクを辿って既存ファイルを切り詰める。一時ファイルへ書いて
+    // rename すると、リンク先ではなく保存パス自体が置き換わる。
+    var write_buf: [4096]u8 = undefined;
+    var atomic_file = try std.fs.cwd().atomicFile(save_path, .{
+        .write_buffer = &write_buf,
+    });
+    defer atomic_file.deinit();
+    try atomic_file.file_writer.interface.writeAll(out.items);
+    try atomic_file.finish();
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -350,6 +359,52 @@ test "save: writes valid JSON snapshot to file" {
     try std.testing.expect(std.mem.indexOf(u8, content, "\"absolute_path\": \"/home/user/project\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"version\": 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\"apparent\": true") != null);
+}
+
+test "save: does not follow a symlink onto an existing file" {
+    const root_name = "project";
+    const root = types.DirEntry{
+        .name = root_name.ptr,
+        .name_len = @intCast(root_name.len),
+        .total_size = 1,
+        .file_count = 1,
+        .dir_count = 1,
+        .children = &.{},
+        .depth = 0,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const victim = try tmp.dir.createFile("victim.txt", .{});
+    try victim.writeAll("ORIGINAL");
+    victim.close();
+    try tmp.dir.symLink("victim.txt", "snap.json", .{});
+
+    const snap_dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(snap_dir);
+
+    var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/snap.json", .{snap_dir});
+
+    try save(std.testing.allocator, &root, "project", 30, full_path, .{
+        .version = schema_version,
+        .absolute_path = "/home/user/project",
+        .created_at_ms = 1,
+        .options = .{},
+    });
+
+    const victim_now = try tmp.dir.readFileAlloc(std.testing.allocator, "victim.txt", 1024);
+    defer std.testing.allocator.free(victim_now);
+    try std.testing.expectEqualStrings("ORIGINAL", victim_now);
+
+    const st = try std.posix.fstatat(tmp.dir.fd, "snap.json", std.posix.AT.SYMLINK_NOFOLLOW);
+    try std.testing.expect(std.posix.S.ISREG(st.mode));
+
+    const content = try tmp.dir.readFileAlloc(std.testing.allocator, "snap.json", 1024 * 1024);
+    defer std.testing.allocator.free(content);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\"root\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "ORIGINAL") == null);
 }
 
 test "load: reads snapshot saved by save()" {
