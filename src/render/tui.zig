@@ -14,9 +14,19 @@ const STDIN_FD: posix.fd_t = 0;
 /// stdout のファイルディスクリプタ
 const STDOUT_FD: posix.fd_t = 1;
 
-/// ターミナルを raw モードに切り替える
+/// original_termios を保存済みか。シグナルハンドラと panic からも読む。
+var termios_saved = std.atomic.Value(bool).init(false);
+/// raw モードへ入ったあとか。復元は一度だけ行う。
+var terminal_active = std.atomic.Value(bool).init(false);
+
+/// ターミナルを raw モードに切り替える。
+/// ISIG は無効のままにする。Ctrl-C はシグナルにならず 0x03 として届き、通常の終了経路で抜ける。
 fn enterRawMode() !void {
     original_termios = try posix.tcgetattr(STDIN_FD);
+    termios_saved.store(true, .release);
+    // 端末を変える前に終了シグナルを捕まえる。ここから先に殺されても復元できる。
+    setupShutdownHandlers();
+
     var raw = original_termios;
 
     // 入力フラグ: Ctrl-S/Q フロー制御・改行変換・パリティ・BREAK を無効化
@@ -39,11 +49,26 @@ fn enterRawMode() !void {
     raw.cc[@intFromEnum(posix.V.TIME)] = 0;
 
     try posix.tcsetattr(STDIN_FD, .FLUSH, raw);
+    terminal_active.store(true, .release);
 }
 
-/// ターミナルを元の設定に戻す
-fn exitRawMode() void {
-    posix.tcsetattr(STDIN_FD, .FLUSH, original_termios) catch {};
+fn writeAllRaw(fd: posix.fd_t, bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = posix.write(fd, bytes[off..]) catch return;
+        if (n == 0) return;
+        off += n;
+    }
+}
+
+/// termios、カーソル表示、代替スクリーンを起動前へ戻す。
+/// 正常終了の defer、SIGTERM / SIGHUP / SIGINT、panic のどれから呼ばれても一度だけ行う。
+pub fn restoreTerminal() void {
+    if (!terminal_active.swap(false, .acq_rel)) return;
+    writeAllRaw(STDOUT_FD, esc.leave_screen);
+    if (termios_saved.load(.acquire)) {
+        posix.tcsetattr(STDIN_FD, .FLUSH, original_termios) catch {};
+    }
 }
 
 /// ANSI エスケープシーケンスをまとめた定数
@@ -52,6 +77,12 @@ const esc = struct {
     const cursor_home = "\x1b[H";
     const cursor_hide = "\x1b[?25l";
     const cursor_show = "\x1b[?25h";
+    const alt_on = "\x1b[?1049h";
+    const alt_off = "\x1b[?1049l";
+    /// 代替スクリーンへ入り、カーソルを隠す。
+    const enter_screen = alt_on ++ cursor_hide;
+    /// カーソルを戻し、代替スクリーンを抜けて起動前の画面を復元する。画面は消さない。
+    const leave_screen = cursor_show ++ alt_off;
     const reset = "\x1b[0m";
     const bold = "\x1b[1m";
     const dim = "\x1b[2m";
@@ -79,6 +110,32 @@ fn setupSigWinch() void {
         .flags = 0, // SA_RESTART を付けないことで read() が EINTR で中断される
     };
     posix.sigaction(posix.SIG.WINCH, &act, null);
+}
+
+/// SIGTERM / SIGHUP / SIGINT。端末を戻してからデフォルト動作で終了する。
+/// defer は走らないため、ここで復元しないと raw モードのまま残る。
+fn handleShutdown(sig: i32) callconv(.c) void {
+    restoreTerminal();
+    const reset = posix.Sigaction{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    const signo = std.math.cast(u6, sig) orelse posix.exit(1);
+    posix.sigaction(signo, &reset, null);
+    if (posix.raise(signo)) |_| {} else |_| {}
+    posix.exit(1);
+}
+
+fn setupShutdownHandlers() void {
+    const act = posix.Sigaction{
+        .handler = .{ .handler = handleShutdown },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.TERM, &act, null);
+    posix.sigaction(posix.SIG.HUP, &act, null);
+    posix.sigaction(posix.SIG.INT, &act, null);
 }
 
 // ─── ソートモード ─────────────────────────────────────────────────────────────
@@ -122,19 +179,14 @@ const Key = enum {
     confirm_no, // n: 削除確認ダイアログで「いいえ」
     escape, // ESC: キャンセル
     quit,
+    ctrl_c, // 0x03: ISIG 無効時の Ctrl-C
     unknown,
 };
 
-/// stdin から1キーを読み取り Key に変換する
-fn readKey() !Key {
-    var buf: [4]u8 = undefined;
-    const n = posix.read(STDIN_FD, &buf) catch |err| {
-        // SIGWINCH 等によるシステムコール割り込みは無視して再描画させる
-        if (err == error.Interrupted) return .unknown;
-        return err;
-    };
-    if (n == 0) return .unknown;
-
+/// 読み取ったバイト列を Key に変換する。
+fn decodeKey(buf: []const u8) Key {
+    if (buf.len == 0) return .unknown;
+    if (buf[0] == 0x03) return .ctrl_c;
     if (buf[0] == 'q' or buf[0] == 'Q') return .quit;
     if (buf[0] == '\r' or buf[0] == '\n') return .enter;
     if (buf[0] == 's' or buf[0] == 'S') return .sort;
@@ -144,8 +196,8 @@ fn readKey() !Key {
 
     // ESC シーケンス (例: \x1b[A = 上矢印)
     if (buf[0] == 0x1b) {
-        if (n == 1) return .escape; // 単独 ESC
-        if (n >= 3 and buf[1] == '[') {
+        if (buf.len == 1) return .escape; // 単独 ESC
+        if (buf.len >= 3 and buf[1] == '[') {
             return switch (buf[2]) {
                 'A' => .up,
                 'B' => .down,
@@ -158,6 +210,23 @@ fn readKey() !Key {
     }
 
     return .unknown;
+}
+
+/// Ctrl-C は削除確認中でも TUI を終了する。q は確認中ならキャンセルのまま。
+fn shouldLeaveTui(key: Key, confirm_delete: bool) bool {
+    if (key == .ctrl_c) return true;
+    return key == .quit and !confirm_delete;
+}
+
+/// stdin から1キーを読み取り Key に変換する
+fn readKey() !Key {
+    var buf: [4]u8 = undefined;
+    const n = posix.read(STDIN_FD, &buf) catch |err| {
+        // SIGWINCH 等によるシステムコール割り込みは無視して再描画させる
+        if (err == error.Interrupted) return .unknown;
+        return err;
+    };
+    return decodeKey(buf[0..n]);
 }
 
 // ─── 表示アイテムリスト ────────────────────────────────────────────────────────
@@ -667,7 +736,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
     try writer.writeAll(" sz - interactive mode");
     try writer.writeAll(esc.reset);
     try writer.print(
-        "  [↑↓] nav  [Enter] expand  [←→] drill  [s] sort:{s}  [d] del  [q] quit\n",
+        "  [↑↓] nav  [Enter] expand  [←→] drill  [s] sort:{s}  [d] del  [q/^C] quit\n",
         .{state.sort_mode.label()},
     );
 
@@ -818,11 +887,10 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
     setupSigWinch();
 
     try enterRawMode();
-    defer exitRawMode();
+    defer restoreTerminal();
 
-    // カーソルを隠す
-    try std.fs.File.stdout().writeAll(esc.cursor_hide);
-    defer std.fs.File.stdout().writeAll(esc.cursor_show) catch {};
+    // 代替スクリーンに入る。終了時に起動前の画面へ戻すため、ここでは主画面を消さない。
+    try std.fs.File.stdout().writeAll(esc.enter_screen);
 
     var state = try State.init(allocator, root, base_path);
     defer state.deinit();
@@ -840,6 +908,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
         try std.fs.File.stdout().writeAll(frame_buf.items);
 
         const key = try readKey();
+
+        // Ctrl-C は確認ダイアログのキャンセルにせず、TUI ごと終了する。
+        if (shouldLeaveTui(key, state.confirm_delete)) break;
 
         // 表示済みのエラーは次の操作で消す。削除に失敗したときは直後に再設定する。
         if (key != .unknown) state.clearStatus();
@@ -869,7 +940,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
 
         // ─── 通常モードのキー処理 ────────────────────────────────────────────
         switch (key) {
-            .quit => break,
+            .quit, .ctrl_c => break,
 
             .up => {
                 if (state.cursor > 0) {
@@ -938,11 +1009,6 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
             .confirm_yes, .confirm_no, .escape, .unknown => {},
         }
     }
-
-    // 終了時に画面をクリア
-    frame_buf.clearRetainingCapacity();
-    try frame_buf.writer(allocator).writeAll(esc.clear_screen ++ esc.cursor_home);
-    try std.fs.File.stdout().writeAll(frame_buf.items);
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -1666,4 +1732,89 @@ test "deleteItem: directory replaced by another inode is not deleted" {
     defer saved.close();
     const keep = try saved.openFile("keep", .{});
     keep.close();
+}
+
+test "regression #94: Ctrl-C quits even while a delete is waiting for confirmation" {
+    try std.testing.expectEqual(Key.ctrl_c, decodeKey("\x03"));
+    try std.testing.expectEqual(Key.quit, decodeKey("q"));
+    try std.testing.expectEqual(Key.quit, decodeKey("Q"));
+    try std.testing.expectEqual(Key.up, decodeKey("\x1b[A"));
+    try std.testing.expectEqual(Key.down, decodeKey("\x1b[B"));
+    try std.testing.expectEqual(Key.right, decodeKey("\x1b[C"));
+    try std.testing.expectEqual(Key.left, decodeKey("\x1b[D"));
+    try std.testing.expectEqual(Key.escape, decodeKey("\x1b"));
+    try std.testing.expectEqual(Key.unknown, decodeKey(""));
+
+    try std.testing.expect(shouldLeaveTui(.ctrl_c, false));
+    try std.testing.expect(shouldLeaveTui(.ctrl_c, true));
+    try std.testing.expect(shouldLeaveTui(.quit, false));
+    try std.testing.expect(!shouldLeaveTui(.quit, true));
+}
+
+test "regression #94: help line tells the user Ctrl-C quits" {
+    const allocator = std.testing.allocator;
+    const root = makeEntry(".", 0, &.{});
+    var state = try State.init(allocator, &root, ".");
+    defer state.deinit();
+    var rendered = try renderToString(allocator, &state, &.{});
+    defer rendered.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "[q/^C] quit") != null);
+}
+
+test "regression #94: restore shows the cursor, leaves the alternate screen, and does not clear it" {
+    try std.testing.expectEqualStrings("\x1b[?1049h\x1b[?25l", esc.enter_screen);
+    try std.testing.expectEqualStrings("\x1b[?25h\x1b[?1049l", esc.leave_screen);
+    try std.testing.expect(std.mem.indexOf(u8, esc.leave_screen, esc.clear_screen) == null);
+
+    const saved_out = try posix.dup(STDOUT_FD);
+    var restored_out = false;
+    errdefer if (!restored_out) {
+        _ = posix.dup2(saved_out, STDOUT_FD) catch {};
+        posix.close(saved_out);
+    };
+
+    const pipe = try posix.pipe();
+    defer posix.close(pipe[0]);
+    try posix.dup2(pipe[1], STDOUT_FD);
+    posix.close(pipe[1]);
+
+    termios_saved.store(false, .release);
+    terminal_active.store(false, .release);
+    defer terminal_active.store(false, .monotonic);
+    restoreTerminal();
+    terminal_active.store(true, .release);
+    restoreTerminal();
+    restoreTerminal();
+
+    try posix.dup2(saved_out, STDOUT_FD);
+    posix.close(saved_out);
+    restored_out = true;
+
+    var buf: [64]u8 = undefined;
+    const n = try posix.read(pipe[0], &buf);
+    try std.testing.expectEqualStrings("\x1b[?25h\x1b[?1049l", buf[0..n]);
+}
+
+fn handlerPtr(action: posix.Sigaction) usize {
+    return @intFromPtr(action.handler.handler);
+}
+
+test "regression #94: SIGTERM, SIGHUP, and SIGINT restore the terminal" {
+    const signals = [_]u6{ posix.SIG.TERM, posix.SIG.HUP, posix.SIG.INT };
+    var saved: [signals.len]posix.Sigaction = undefined;
+    for (signals, 0..) |sig, i| {
+        posix.sigaction(sig, null, &saved[i]);
+    }
+    defer {
+        for (signals, 0..) |sig, i| {
+            posix.sigaction(sig, &saved[i], null);
+        }
+    }
+
+    setupShutdownHandlers();
+    for (signals) |sig| {
+        var got: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &got);
+        try std.testing.expectEqual(@intFromPtr(&handleShutdown), handlerPtr(got));
+    }
 }
