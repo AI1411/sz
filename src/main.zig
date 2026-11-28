@@ -152,8 +152,9 @@ pub fn main() !void {
     // 現在時刻 (--older フィルタ用)
     const now_sec: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
 
-    // フィルタリングされた DirEntry ツリーを構築する
-    const filtered_root = try filterTree(
+    // フィルタリングされた DirEntry ツリーを構築する。
+    // TUI の削除成功時に、この木のサイズと件数を書き換える。
+    var filtered_root = try filterTree(
         allocator,
         &result.root,
         parsed.excludePatterns(),
