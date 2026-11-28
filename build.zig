@@ -229,6 +229,18 @@ pub fn build(b: *std.Build) void {
     const tui_tests = b.addTest(.{ .root_module = tui_test_mod });
     const run_tui_tests = b.addRunArtifact(tui_tests);
 
+    // -i を端末なしで実行したときの回帰テスト。ビルドした sz を子プロセスで起動する。
+    const interactive_tty_options = b.addOptions();
+    interactive_tty_options.addOptionPath("sz_exe", exe.getEmittedBin());
+    const interactive_tty_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/interactive_tty_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    interactive_tty_test_mod.addOptions("build_options", interactive_tty_options);
+    const interactive_tty_tests = b.addTest(.{ .root_module = interactive_tty_test_mod });
+    const run_interactive_tty_tests = b.addRunArtifact(interactive_tty_tests);
+
     // filter/pattern.zig テスト
     const filter_pattern_test_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
@@ -425,6 +437,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_export_snapshot_tests.step);
     test_step.dependOn(&run_compare_tests.step);
     test_step.dependOn(&run_tui_tests.step);
+    test_step.dependOn(&run_interactive_tty_tests.step);
 
     // ─── ベンチマーク ─────────────────────────────────────────────────────────
     const bench_step = b.step("bench", "Run benchmark tests");
