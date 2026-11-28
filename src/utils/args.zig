@@ -2,8 +2,9 @@ const std = @import("std");
 const jobs_limit = @import("jobs");
 const size_fmt = @import("size_fmt");
 const ansi = @import("ansi");
+const preset_mod = @import("preset");
 
-pub const Preset = enum { dev, media, logs };
+pub const Preset = preset_mod.Preset;
 
 /// --exclude / --only に指定できる最大パターン数。超えたらエラーにする。
 pub const MAX_PATTERNS: usize = 32;
@@ -231,16 +232,10 @@ const Parser = struct {
     fn takePreset(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
         if (self.preset != null) return rejectDuplicate("--preset");
         const name = try optionValue(argv, index, option, inline_value, "preset name (dev, media, logs)");
-        if (std.mem.eql(u8, name, "dev")) {
-            self.preset = .dev;
-        } else if (std.mem.eql(u8, name, "media")) {
-            self.preset = .media;
-        } else if (std.mem.eql(u8, name, "logs")) {
-            self.preset = .logs;
-        } else {
+        self.preset = preset_mod.parse(name) orelse {
             std.debug.print("error: unknown preset '{s}' (available: dev, media, logs)\n", .{name});
             return error.InvalidArgument;
-        }
+        };
     }
 
     fn takeSave(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {

@@ -4,7 +4,7 @@
 
 ## 特徴
 
-- **高速スキャン**: 並列ワーカーとプラットフォーム最適化 (Linux: `getdents64` / `io_uring`、macOS: POSIX readdir)
+- **高速スキャン**: 並列ワーカーがディレクトリを走査する（Linux と macOS で同じスキャナ）
 - **ツリー表示 / フラット表示**: ディレクトリ構造を見やすく可視化
 - **インタラクティブ TUI**: キーボード操作でディレクトリを探索・削除
 - **フィルタリング**: サイズ・名前・更新日時・プリセットで絞り込み
@@ -212,7 +212,7 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | ビルド | `zig build -Doptimize=ReleaseFast` |
 | 計測ツール | [hyperfine](https://github.com/sharkdp/hyperfine) (warmup 2回, 5回計測) |
 
-> **Note**: macOS は POSIX readdir を使用。Linux では `getdents64` / `io_uring` による追加最適化が有効になります。
+> **Note**: 計測は macOS。Linux でも配布バイナリは同じ並列スキャナでディレクトリを列挙する。
 
 ### 10 万ファイル (100,000 files)
 
@@ -233,7 +233,6 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | JSON 出力 | ✅ | ❌ | ✅ | ❌ | ❌ |
 | CSV 出力 | ✅ | ❌ | ❌ | ❌ | ❌ |
 | スナップショット比較 | ✅ | ❌ | ❌ | ❌ | ❌ |
-| io_uring 最適化 (Linux) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | フィルタリング | ✅ | 限定的 | ❌ | 限定的 | ❌ |
 | 単一バイナリ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 依存なし | ✅ | ✅ | ❌ | ❌ | ❌ |
