@@ -13,6 +13,16 @@ pub const SnapshotEntry = struct {
 /// スナップショット JSON のスキーマ。前提（絶対パス・オプション）を含む。
 pub const schema_version: u32 = 1;
 
+/// 一括で読む上限。これを超えるファイルは `InvalidSnapshot`。
+const max_snapshot_bytes: usize = 64 * 1024 * 1024;
+
+/// `children` の最大段数。スキャン側の `DirEntry.depth` と同じ 255。
+const max_entry_depth: u32 = 255;
+
+/// JSON の `{` / `[` の最大ネスト。
+/// ルートオブジェクトと `entries` 配列で 2 段、各エントリの object と `children` 配列で 2 段。
+const max_json_depth: u32 = 2 + max_entry_depth * 2;
+
 /// 読み込んだスナップショットの全データ。
 pub const Snapshot = struct {
     /// 0 は前提を記録していない古いスナップショット。
@@ -28,8 +38,14 @@ pub const Snapshot = struct {
 /// JSON スナップショットファイルをロードする。
 /// allocator はアリーナを推奨（Snapshot の全フィールドはアリーナ管理）。
 pub fn load(allocator: std.mem.Allocator, path: []const u8) !Snapshot {
-    const content = try std.fs.cwd().readFileAlloc(allocator, path, 512 * 1024 * 1024);
+    const content = std.fs.cwd().readFileAlloc(allocator, path, max_snapshot_bytes) catch |err| {
+        if (err == error.FileTooBig) return error.InvalidSnapshot;
+        return err;
+    };
     defer allocator.free(content);
+
+    // 深いネストは JSON パーサに渡す前に拒否する。
+    if (jsonNestingExceeds(content, max_json_depth)) return error.InvalidSnapshot;
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
@@ -56,7 +72,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Snapshot {
         .array => |a| a,
         else => return error.InvalidSnapshot,
     };
-    const entries = try parseSnapshotEntries(allocator, entries_arr.items);
+    const entries = try parseSnapshotEntries(allocator, entries_arr.items, 1);
 
     const version: u32 = if (obj.get("version")) |v| parseU32(v) orelse 0 else 0;
     const absolute_path: ?[]const u8 = if (obj.get("absolute_path")) |v| switch (v) {
@@ -83,7 +99,9 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Snapshot {
     };
 }
 
-fn parseSnapshotEntries(allocator: std.mem.Allocator, items: []const std.json.Value) ![]SnapshotEntry {
+fn parseSnapshotEntries(allocator: std.mem.Allocator, items: []const std.json.Value, depth: u32) ![]SnapshotEntry {
+    if (depth > max_entry_depth) return error.InvalidSnapshot;
+
     var list: std.ArrayList(SnapshotEntry) = .{};
     for (items) |item| {
         const obj = switch (item) {
@@ -107,7 +125,10 @@ fn parseSnapshotEntries(allocator: std.mem.Allocator, items: []const std.json.Va
         if (obj.get("children")) |c| {
             switch (c) {
                 .array => |a| {
-                    children = try parseSnapshotEntries(allocator, a.items);
+                    // 空の children は葉なので、上限の段でも再帰しない。
+                    if (a.items.len != 0) {
+                        children = try parseSnapshotEntries(allocator, a.items, depth + 1);
+                    }
                 },
                 else => {},
             }
@@ -120,6 +141,40 @@ fn parseSnapshotEntries(allocator: std.mem.Allocator, items: []const std.json.Va
         });
     }
     return list.toOwnedSlice(allocator);
+}
+
+/// 文字列の外にある `{` と `[` が `limit` を超えるとき true。
+/// 超えたファイルは JSON パーサに渡さない。
+fn jsonNestingExceeds(content: []const u8, limit: u32) bool {
+    var depth: u32 = 0;
+    var in_string = false;
+    var escaped = false;
+    for (content) |byte| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            switch (byte) {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                else => {},
+            }
+            continue;
+        }
+        switch (byte) {
+            '"' => in_string = true,
+            '{', '[' => {
+                if (depth >= limit) return true;
+                depth += 1;
+            },
+            '}', ']' => {
+                if (depth != 0) depth -= 1;
+            },
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// 対象パスやスキャンオプションがスナップショットの前提と違うとき、警告を書く。
@@ -584,4 +639,148 @@ test "assumptions: legacy snapshot warns on a different path or new options" {
     const quiet = try collectWarnings(&snap, "dirA", "/tmp/dirA", .{});
     defer std.testing.allocator.free(quiet);
     try std.testing.expectEqual(@as(usize, 0), quiet.len);
+}
+
+fn chainDirEntries(nodes: []types.DirEntry) types.DirEntry {
+    const name = "n";
+    for (nodes, 0..) |*node, i| {
+        node.* = .{
+            .name = name.ptr,
+            .name_len = 1,
+            .total_size = 1,
+            .file_count = 0,
+            .dir_count = if (i + 1 == nodes.len) 0 else 1,
+            .children = if (i + 1 == nodes.len) &.{} else nodes[i + 1 .. i + 2],
+            .depth = @intCast(@min(i + 1, std.math.maxInt(u8))),
+        };
+    }
+    const root_name = "root";
+    return .{
+        .name = root_name.ptr,
+        .name_len = @intCast(root_name.len),
+        .total_size = 1,
+        .file_count = 0,
+        .dir_count = 1,
+        .children = nodes[0..1],
+        .depth = 0,
+    };
+}
+
+fn entryChainLen(entries: []const SnapshotEntry) usize {
+    var n: usize = 0;
+    var current = entries;
+    while (current.len != 0) {
+        n += 1;
+        current = current[0].children;
+    }
+    return n;
+}
+
+fn saveChain(tmp: *std.testing.TmpDir, levels: usize) ![]u8 {
+    const nodes = try std.testing.allocator.alloc(types.DirEntry, levels);
+    defer std.testing.allocator.free(nodes);
+    const root = chainDirEntries(nodes);
+
+    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_path);
+    const full_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/chain-{d}.json", .{ dir_path, levels });
+    errdefer std.testing.allocator.free(full_path);
+
+    try save(std.testing.allocator, &root, "root", 1, full_path, .{
+        .version = schema_version,
+        .absolute_path = "/tmp/root",
+        .created_at_ms = 1,
+        .options = .{},
+    });
+    return full_path;
+}
+
+test "load: entry depth at the DirEntry limit still loads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const full_path = try saveChain(&tmp, max_entry_depth);
+    defer std.testing.allocator.free(full_path);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const snap = try load(arena.allocator(), full_path);
+    try std.testing.expectEqual(@as(usize, max_entry_depth), entryChainLen(snap.entries));
+}
+
+test "load: entry depth past the limit is InvalidSnapshot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const full_path = try saveChain(&tmp, max_entry_depth + 1);
+    defer std.testing.allocator.free(full_path);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidSnapshot, load(arena.allocator(), full_path));
+}
+
+test "load: file over the size limit is InvalidSnapshot" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_path);
+    var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/huge.json", .{dir_path});
+
+    const file = try std.fs.cwd().createFile(full_path, .{});
+    defer file.close();
+    try file.seekTo(max_snapshot_bytes);
+    try file.writeAll("x");
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidSnapshot, load(arena.allocator(), full_path));
+}
+
+test "load: braces inside strings do not count as nesting" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir_path);
+    var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/braces.json", .{dir_path});
+
+    const file = try std.fs.cwd().createFile(full_path, .{});
+    try file.writeAll(
+        \\{"root":"{[{","total_size":1,"entries":[{"path":"}][[[","size":1,"children":[]}]}
+    );
+    file.close();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const snap = try load(arena.allocator(), full_path);
+    try std.testing.expectEqualStrings("{[{", snap.root_path);
+    try std.testing.expectEqualStrings("}][[[", snap.entries[0].path);
+}
+
+test "json nesting scan rejects extreme depth and ignores strings" {
+    const levels: usize = 100_000;
+    const buf = try std.testing.allocator.alloc(u8, levels);
+    defer std.testing.allocator.free(buf);
+    @memset(buf, '[');
+    try std.testing.expect(jsonNestingExceeds(buf, max_json_depth));
+
+    const allowed = try std.testing.allocator.alloc(u8, max_json_depth);
+    defer std.testing.allocator.free(allowed);
+    @memset(allowed, '{');
+    try std.testing.expect(!jsonNestingExceeds(allowed, max_json_depth));
+
+    // エスケープされた引用符のあとに続く括弧は文字列の中なので段数に数えない。
+    const prefix = "{\"root\":\"";
+    const suffix = "\"}";
+    const brackets: usize = 1000;
+    const text = try std.testing.allocator.alloc(u8, prefix.len + 2 + brackets + suffix.len);
+    defer std.testing.allocator.free(text);
+    @memcpy(text[0..prefix.len], prefix);
+    text[prefix.len] = '\\';
+    text[prefix.len + 1] = '"';
+    @memset(text[prefix.len + 2 .. prefix.len + 2 + brackets], '[');
+    @memcpy(text[prefix.len + 2 + brackets ..], suffix);
+    try std.testing.expect(!jsonNestingExceeds(text, max_json_depth));
 }
