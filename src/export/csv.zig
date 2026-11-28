@@ -109,6 +109,79 @@ fn fieldNeedsQuotes(field: []const u8) bool {
 
 // ─── tests ───────────────────────────────────────────────────────────────────
 
+fn parseCsv(allocator: std.mem.Allocator, text: []const u8) ![][5][]u8 {
+    var rows: std.ArrayList([5][]u8) = .{};
+    errdefer {
+        for (rows.items) |row| {
+            for (row) |field| allocator.free(field);
+        }
+        rows.deinit(allocator);
+    }
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        if (i == text.len or text[i] == '\n') {
+            if (i > line_start) {
+                const fields = try parseCsvLine(allocator, text[line_start..i]);
+                rows.append(allocator, fields) catch |err| {
+                    for (fields) |field| allocator.free(field);
+                    return err;
+                };
+            }
+            line_start = i + 1;
+        }
+    }
+    return rows.toOwnedSlice(allocator);
+}
+
+fn parseCsvLine(allocator: std.mem.Allocator, line: []const u8) ![5][]u8 {
+    var fields: [5][]u8 = .{ &.{}, &.{}, &.{}, &.{}, &.{} };
+    var n: usize = 0;
+    errdefer {
+        for (fields[0..n]) |field| allocator.free(field);
+    }
+    var i: usize = 0;
+    while (n < 5) {
+        if (i < line.len and line[i] == '"') {
+            i += 1;
+            var buf: std.ArrayList(u8) = .{};
+            errdefer buf.deinit(allocator);
+            while (i < line.len) {
+                if (line[i] == '"') {
+                    if (i + 1 < line.len and line[i + 1] == '"') {
+                        try buf.append(allocator, '"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                try buf.append(allocator, line[i]);
+                i += 1;
+            }
+            fields[n] = try buf.toOwnedSlice(allocator);
+        } else {
+            const start = i;
+            while (i < line.len and line[i] != ',') : (i += 1) {}
+            fields[n] = try allocator.dupe(u8, line[start..i]);
+        }
+        n += 1;
+        if (n < 5) {
+            if (i >= line.len or line[i] != ',') return error.TestUnexpectedResult;
+            i += 1;
+        }
+    }
+    if (i != line.len) return error.TestUnexpectedResult;
+    return fields;
+}
+
+fn freeCsv(allocator: std.mem.Allocator, rows: [][5][]u8) void {
+    for (rows) |row| {
+        for (row) |field| allocator.free(field);
+    }
+    allocator.free(rows);
+}
+
 test "render: header row present" {
     const root_name = "root";
     const root = types.DirEntry{
@@ -126,8 +199,14 @@ test "render: header row present" {
 
     try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
 
-    const csv = buf.items;
-    try std.testing.expect(std.mem.indexOf(u8, csv, "path,size_bytes,files,dirs,percentage") != null);
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("path", rows[0][0]);
+    try std.testing.expectEqualStrings("size_bytes", rows[0][1]);
+    try std.testing.expectEqualStrings("files", rows[0][2]);
+    try std.testing.expectEqualStrings("dirs", rows[0][3]);
+    try std.testing.expectEqualStrings("percentage", rows[0][4]);
 }
 
 test "render: child entry row is correct" {
@@ -158,12 +237,15 @@ test "render: child entry row is correct" {
 
     try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
 
-    const csv = buf.items;
-    // ヘッダーが先頭行
-    try std.testing.expect(std.mem.startsWith(u8, csv, "path,size_bytes,files,dirs,percentage\n"));
-    // node_modules の行が存在する
-    try std.testing.expect(std.mem.indexOf(u8, csv, "node_modules") != null);
-    try std.testing.expect(std.mem.indexOf(u8, csv, "510656512") != null);
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("path", rows[0][0]);
+    try std.testing.expectEqualStrings("./node_modules", rows[1][0]);
+    try std.testing.expectEqualStrings("510656512", rows[1][1]);
+    try std.testing.expectEqualStrings("8234", rows[1][2]);
+    try std.testing.expectEqualStrings("1102", rows[1][3]);
+    try std.testing.expectEqualStrings("40.2", rows[1][4]);
 }
 
 test "render: nested percentage is the share of the root" {
@@ -216,9 +298,14 @@ test "render: percentage is computed" {
 
     try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
 
-    const csv = buf.items;
-    // 50.0% が含まれる
-    try std.testing.expect(std.mem.indexOf(u8, csv, "50.0") != null);
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("./big", rows[1][0]);
+    try std.testing.expectEqualStrings("500", rows[1][1]);
+    try std.testing.expectEqualStrings("5", rows[1][2]);
+    try std.testing.expectEqualStrings("0", rows[1][3]);
+    try std.testing.expectEqualStrings("50.0", rows[1][4]);
 }
 
 fn testEntry(name: []const u8, size: u64, files: u32, dirs: u32, children: []types.DirEntry) types.DirEntry {
@@ -270,6 +357,17 @@ test "render: quotes commas and quotes, and replaces control characters" {
         \\
     ;
     try std.testing.expectEqualStrings(expected, buf.items);
+
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 7), rows.len);
+    try std.testing.expectEqualStrings("./b,c", rows[1][0]);
+    try std.testing.expectEqualStrings("./b,c/d,e", rows[2][0]);
+    try std.testing.expectEqualStrings("./nl?line2", rows[3][0]);
+    try std.testing.expectEqualStrings("./say\"hi", rows[4][0]);
+    try std.testing.expectEqualStrings("./\"hi", rows[5][0]);
+    try std.testing.expectEqualStrings("./plain", rows[6][0]);
+    try std.testing.expectEqualStrings("4", rows[2][1]);
 }
 
 test "render: neutralizes fields that spreadsheets would treat as formulas" {
@@ -346,9 +444,16 @@ test "render: writes a path longer than the old 4096-byte buffer" {
 
     try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
 
-    try std.testing.expect(buf.items.len > 4096);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, name) != null);
-    try std.testing.expect(std.mem.endsWith(u8, buf.items, ",1,1,0,0.0\n"));
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expect(rows[1][0].len > 4096);
+    try std.testing.expect(std.mem.startsWith(u8, rows[1][0], "./"));
+    try std.testing.expect(std.mem.endsWith(u8, rows[1][0], name));
+    try std.testing.expectEqualStrings("1", rows[1][1]);
+    try std.testing.expectEqualStrings("1", rows[1][2]);
+    try std.testing.expectEqualStrings("0", rows[1][3]);
+    try std.testing.expectEqualStrings("0.0", rows[1][4]);
 }
 
 test "render: replaces terminal control characters in directory names" {
@@ -362,7 +467,10 @@ test "render: replaces terminal control characters in directory names" {
 
     try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
 
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "./esc?[31mRED?[2J?x") != null);
+    const rows = try parseCsv(std.testing.allocator, buf.items);
+    defer freeCsv(std.testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("./esc?[31mRED?[2J?x", rows[1][0]);
     try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x7f) == null);
 }

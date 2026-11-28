@@ -465,7 +465,15 @@ test "scan: directory symlink loop is not followed again" {
     try std.testing.expect(childByName(again, "again") == null);
 }
 
+/// root は mode 000 でもディレクトリを読める。権限拒否の検証にはならない。
+fn runningAsRoot() bool {
+    if (comptime @import("builtin").os.tag == .windows) return false;
+    return std.posix.geteuid() == 0;
+}
+
 test "scan: permission denied directory is skipped" {
+    if (runningAsRoot()) return error.SkipZigTest;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -486,6 +494,7 @@ test "scan: permission denied directory is skipped" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = try tmp.dir.realpath("noaccess", &path_buf);
     try std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o000, 0);
+    defer std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o755, 0) catch {};
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -493,13 +502,13 @@ test "scan: permission denied directory is skipped" {
     const root_path = try tmp.dir.realpath(".", &path_buf);
     const result = try scan(arena.allocator(), root_path, .{ .apparent = true });
 
-    try std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o755, 0);
-
     try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
     try std.testing.expectEqual(@as(u64, 2), result.root.total_size);
 }
 
 test "scan: perm_errors incremented for permission denied directory" {
+    if (runningAsRoot()) return error.SkipZigTest;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -513,14 +522,13 @@ test "scan: perm_errors incremented for permission denied directory" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = try tmp.dir.realpath("noaccess", &path_buf);
     try std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o000, 0);
+    defer std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o755, 0) catch {};
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
     const root_path = try tmp.dir.realpath(".", &path_buf);
     const result = try scan(arena.allocator(), root_path, .{ .apparent = true });
-
-    try std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o755, 0);
 
     try std.testing.expectEqual(@as(u32, 1), result.perm_errors);
 }
@@ -863,20 +871,27 @@ test "scan: exclude_patterns does not walk matching directories" {
 
     var denied_buf: [std.fs.max_path_bytes]u8 = undefined;
     const denied_path = try tmp.dir.realpath("src/vendor/node_modules/noaccess", &denied_buf);
-    try posix.fchmodat(posix.AT.FDCWD, denied_path, 0o000, 0);
-    defer posix.fchmodat(posix.AT.FDCWD, denied_path, 0o755, 0) catch {};
+    // 権限拒否の確認だけ root では成立しない。除外の検証は続行する。
+    if (!runningAsRoot()) {
+        try posix.fchmodat(posix.AT.FDCWD, denied_path, 0o000, 0);
+        defer posix.fchmodat(posix.AT.FDCWD, denied_path, 0o755, 0) catch {};
+
+        var denied_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer denied_arena.deinit();
+        var denied_root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const denied_root = try tmp.dir.realpath(".", &denied_root_buf);
+        const walked = try scan(denied_arena.allocator(), denied_root, .{ .apparent = true, .jobs = 4 });
+        try std.testing.expectEqual(@as(u32, 1), walked.perm_errors);
+        try std.testing.expectEqual(@as(u64, 137), walked.root.total_size);
+        const walked_src = childByName(walked.root, "src") orelse return error.TestExpectedEqual;
+        const walked_vendor = childByName(walked_src, "vendor") orelse return error.TestExpectedEqual;
+        try std.testing.expect(childByName(walked_vendor, "node_modules") != null);
+    }
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try tmp.dir.realpath(".", &path_buf);
-
-    const walked = try scan(arena.allocator(), path, .{ .apparent = true, .jobs = 4 });
-    try std.testing.expectEqual(@as(u32, 1), walked.perm_errors);
-    try std.testing.expectEqual(@as(u64, 137), walked.root.total_size);
-    const walked_src = childByName(walked.root, "src") orelse return error.TestExpectedEqual;
-    const walked_vendor = childByName(walked_src, "vendor") orelse return error.TestExpectedEqual;
-    try std.testing.expect(childByName(walked_vendor, "node_modules") != null);
 
     const exclude = [_][]const u8{ "node_modules", "cache-*", "*.log" };
     const result = try scan(arena.allocator(), path, .{

@@ -533,6 +533,26 @@ fn buildItemList(
     }
 }
 
+/// スキャン基準パス、ドリルダウンした祖先、展開リスト上の対象から削除パスを作る。
+/// リストの parent_index が展開した祖先。ドリルダウン分はリストに含まれない。
+fn deleteTargetPath(
+    scan_base_path: []const u8,
+    drilled: []const *const types.DirEntry,
+    list: []const Item,
+    index: usize,
+    buf: *[std.fs.max_path_bytes]u8,
+) ![]const u8 {
+    var fbs = std.io.fixedBufferStream(buf);
+    const w = fbs.writer();
+    try w.writeAll(scan_base_path);
+    for (drilled) |entry| {
+        try w.writeByte('/');
+        try w.writeAll(entry.nameSlice());
+    }
+    try writeExpandedPath(list, index, w);
+    return fbs.getWritten();
+}
+
 /// 展開ツリー上の祖先から順に `/name` を書き出す。
 fn writeExpandedPath(list: []const Item, index: usize, w: anytype) !void {
     if (list[index].parent_index) |parent| {
@@ -724,15 +744,8 @@ const State = struct {
         index: usize,
         buf: *[std.fs.max_path_bytes]u8,
     ) ![]const u8 {
-        var fbs = std.io.fixedBufferStream(buf);
-        const w = fbs.writer();
-        try w.writeAll(self.scan_base_path);
-        for (self.root_stack.items[1..]) |entry| {
-            try w.writeByte('/');
-            try w.writeAll(entry.nameSlice());
-        }
-        try writeExpandedPath(list, index, w);
-        return fbs.getWritten();
+        const drilled = if (self.root_stack.items.len > 1) self.root_stack.items[1..] else &.{};
+        return deleteTargetPath(self.scan_base_path, drilled, list, index, buf);
     }
 
     /// ルートから対象までの DirEntry。root_stack のあと、展開中の祖先、最後が対象。
@@ -1660,6 +1673,30 @@ test "State: expanded grandchild delete path includes every ancestor" {
     try std.testing.expectEqualStrings("/demo/a/b/src", path);
 }
 
+test "deleteTargetPath: expanded names and drill-down prefix stay distinct" {
+    const src_child = makeEntry("src", 30, &.{});
+    const b = makeEntry("b", 30, &.{});
+    const a = makeEntry("a", 30, &.{});
+    const src_root = makeEntry("src", 10, &.{});
+    const expanded = [_]Item{
+        .{ .entry = &a, .depth = 0, .is_last = false, .expanded = true, .parent_index = null },
+        .{ .entry = &b, .depth = 1, .is_last = true, .expanded = true, .parent_index = 0 },
+        .{ .entry = &src_child, .depth = 2, .is_last = true, .expanded = false, .parent_index = 1 },
+        .{ .entry = &src_root, .depth = 0, .is_last = true, .expanded = false, .parent_index = null },
+    };
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("/demo/a/b/src", try deleteTargetPath("/demo", &.{}, &expanded, 2, &buf));
+    try std.testing.expectEqualStrings("/demo/src", try deleteTargetPath("/demo", &.{}, &expanded, 3, &buf));
+
+    // ドリルダウン後のリストに a は含まれない。a は prefix として一度だけ入る。
+    const drilled_items = [_]Item{
+        .{ .entry = &b, .depth = 0, .is_last = true, .expanded = true, .parent_index = null },
+        .{ .entry = &src_child, .depth = 1, .is_last = true, .expanded = false, .parent_index = 0 },
+    };
+    const drilled = [_]*const types.DirEntry{&a};
+    try std.testing.expectEqualStrings("/demo/a/b/src", try deleteTargetPath("/demo", &drilled, &drilled_items, 1, &buf));
+}
+
 test "State: drill-down plus expanded child delete path" {
     const allocator = std.testing.allocator;
     var b_children = [_]types.DirEntry{
@@ -1859,7 +1896,15 @@ test "deleteItem: missing path stays listed and reports the error" {
     try std.testing.expect(std.mem.indexOf(u8, rendered.items, "ghost") != null);
 }
 
+/// root はディレクトリの書き込みビットを無視して削除できる。
+fn runningAsRoot() bool {
+    if (comptime @import("builtin").os.tag == .windows) return false;
+    return posix.geteuid() == 0;
+}
+
 test "deleteItem: permission failure keeps the directory and reports the error" {
+    if (runningAsRoot()) return error.SkipZigTest;
+
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
