@@ -226,6 +226,8 @@ fn readKey() !Key {
         if (err == error.Interrupted) return .unknown;
         return err;
     };
+    // 0 バイトは EOF。unknown のままだと切断後も read がすぐ返り、再描画が止まらない。
+    if (n == 0) return .quit;
     return decodeKey(buf[0..n]);
 }
 
@@ -2132,4 +2134,28 @@ test "regression #95: tree bars follow ancestors and the path shows drill-down" 
     defer drilled_frame.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, drilled_frame.items, "Path: /demo/a") != null);
     try std.testing.expect(linesFit(drilled_frame.items, 80));
+}
+
+test "regression #96: a zero-byte read is EOF and quits instead of spinning" {
+    const saved_in = try posix.dup(STDIN_FD);
+    var restored_in = false;
+    errdefer if (!restored_in) {
+        _ = posix.dup2(saved_in, STDIN_FD) catch {};
+        posix.close(saved_in);
+    };
+
+    const pipe = try posix.pipe();
+    defer posix.close(pipe[0]);
+    // 書き込み側を閉じると read は 0 バイト（EOF）を返す。端末切断と同じ。
+    posix.close(pipe[1]);
+    try posix.dup2(pipe[0], STDIN_FD);
+
+    const key = try readKey();
+
+    try posix.dup2(saved_in, STDIN_FD);
+    posix.close(saved_in);
+    restored_in = true;
+
+    try std.testing.expectEqual(Key.quit, key);
+    try std.testing.expect(shouldLeaveTui(key, false));
 }
