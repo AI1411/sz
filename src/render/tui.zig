@@ -168,6 +168,8 @@ const Item = struct {
     is_last: bool,
     /// 展開済みかどうか
     expanded: bool,
+    /// フラットリスト上の親。現在表示中ルートの直下は null。
+    parent_index: ?usize,
 };
 
 /// children をソートモードに従ってインデックスのスライスとして返す。
@@ -211,7 +213,9 @@ fn buildItemList(
     expanded_set: *const std.AutoHashMap(usize, void),
     deleted_set: *const std.AutoHashMap(usize, void),
     sort_mode: SortMode,
+    parent_index: ?usize,
 ) !void {
+    const my_index = list.items.len;
     const ptr_key = @intFromPtr(entry);
     const expanded = expanded_set.contains(ptr_key);
     try list.append(allocator, .{
@@ -219,6 +223,7 @@ fn buildItemList(
         .depth = depth,
         .is_last = is_last,
         .expanded = expanded,
+        .parent_index = parent_index,
     });
     if (expanded and entry.children.len > 0) {
         const indices = try sortedChildIndices(allocator, entry.children, sort_mode);
@@ -235,9 +240,18 @@ fn buildItemList(
             const child = &entry.children[idx];
             if (deleted_set.contains(@intFromPtr(child))) continue;
             vi += 1;
-            try buildItemList(allocator, list, child, depth + 1, vi == visible, expanded_set, deleted_set, sort_mode);
+            try buildItemList(allocator, list, child, depth + 1, vi == visible, expanded_set, deleted_set, sort_mode, my_index);
         }
     }
+}
+
+/// 展開ツリー上の祖先から順に `/name` を書き出す。
+fn writeExpandedPath(list: []const Item, index: usize, w: anytype) !void {
+    if (list[index].parent_index) |parent| {
+        try writeExpandedPath(list, parent, w);
+    }
+    try w.writeByte('/');
+    try w.writeAll(list[index].entry.nameSlice());
 }
 
 // ─── 状態 ─────────────────────────────────────────────────────────────────────
@@ -302,7 +316,7 @@ const State = struct {
             const child = &root.children[idx];
             if (self.deleted.contains(@intFromPtr(child))) continue;
             vi += 1;
-            try buildItemList(self.allocator, &list, child, 0, vi == visible, &self.expanded, &self.deleted, self.sort_mode);
+            try buildItemList(self.allocator, &list, child, 0, vi == visible, &self.expanded, &self.deleted, self.sort_mode, null);
         }
         return list;
     }
@@ -319,6 +333,37 @@ const State = struct {
             try w.writeAll(entry.nameSlice());
         }
         return fbs.getWritten();
+    }
+
+    /// 選択中アイテムの削除対象パス。
+    /// ドリルダウンした root_stack に加え、Enter で展開した祖先ディレクトリも含める。
+    fn buildDeletePath(
+        self: *const State,
+        list: []const Item,
+        index: usize,
+        buf: *[std.fs.max_path_bytes]u8,
+    ) ![]const u8 {
+        var fbs = std.io.fixedBufferStream(buf);
+        const w = fbs.writer();
+        try w.writeAll(self.scan_base_path);
+        for (self.root_stack.items[1..]) |entry| {
+            try w.writeByte('/');
+            try w.writeAll(entry.nameSlice());
+        }
+        try writeExpandedPath(list, index, w);
+        return fbs.getWritten();
+    }
+
+    /// 選択中アイテムをファイルシステムから削除し、削除済み集合に入れる。
+    fn deleteItem(self: *State, list: []const Item, index: usize) !void {
+        var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const full_path = try self.buildDeletePath(list, index, &full_path_buf);
+        std.fs.deleteFileAbsolute(full_path) catch |e| {
+            if (e == error.IsDir) {
+                std.fs.deleteTreeAbsolute(full_path) catch {};
+            }
+        };
+        try self.deleted.put(@intFromPtr(list[index].entry), {});
     }
 };
 
@@ -503,24 +548,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 .confirm_yes => {
                     state.confirm_delete = false;
                     if (list.items.len > 0) {
-                        const item = list.items[state.cursor];
-                        // 削除対象の絶対パスを構築
-                        var current_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                        const current_dir = try state.buildCurrentPath(&current_path_buf);
-                        var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                        const full_path = try std.fmt.bufPrint(
-                            &full_path_buf,
-                            "{s}/{s}",
-                            .{ current_dir, item.entry.nameSlice() },
-                        );
-                        // ファイルまたはディレクトリを削除
-                        std.fs.deleteFileAbsolute(full_path) catch |e| {
-                            if (e == error.IsDir) {
-                                std.fs.deleteTreeAbsolute(full_path) catch {};
-                            }
-                        };
-                        // 削除済みセットに追加してリストから除外
-                        try state.deleted.put(@intFromPtr(item.entry), {});
+                        try state.deleteItem(list.items, state.cursor);
                         // カーソル位置を調整
                         var new_list = try state.buildList();
                         defer new_list.deinit(allocator);
@@ -648,7 +676,7 @@ test "buildItemList: flat entries (no expansion)" {
     defer list.deinit(allocator);
 
     for (root.children, 0..) |*child, i| {
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
     }
 
     // 展開なしなので a, b の2項目のみ
@@ -679,7 +707,7 @@ test "buildItemList: expanded entry shows children" {
     defer list.deinit(allocator);
 
     for (root.children, 0..) |*child, i| {
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
     }
 
     // parent + child1 の2項目
@@ -709,7 +737,7 @@ test "buildItemList: deleted entry is skipped" {
 
     for (root.children, 0..) |*child, i| {
         if (deleted.contains(@intFromPtr(child))) continue;
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
     }
 
     try std.testing.expectEqual(@as(usize, 1), list.items.len);
@@ -787,6 +815,145 @@ test "State: drill-down and back" {
 test "getTerminalRows: returns positive row count" {
     const rows = getTerminalRows();
     try std.testing.expect(rows > 0);
+}
+
+fn findItem(list: []const Item, depth: u32, name: []const u8) ?usize {
+    for (list, 0..) |item, i| {
+        if (item.depth == depth and std.mem.eql(u8, item.entry.nameSlice(), name)) return i;
+    }
+    return null;
+}
+
+test "State: expanded child delete path includes ancestors" {
+    const allocator = std.testing.allocator;
+    // demo/a/src と demo/src が並ぶ。展開した子の src を消すパスは親 a を含む。
+    var a_children = [_]types.DirEntry{
+        makeEntry("src", 2_000_000, &.{}),
+    };
+    var root_children = [_]types.DirEntry{
+        makeEntry("a", 2_000_000, &a_children),
+        makeEntry("src", 100, &.{}),
+    };
+    const root = makeEntry("demo", 2_000_100, &root_children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+
+    const child = findItem(list.items, 1, "src") orelse return error.TestUnexpectedResult;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try state.buildDeletePath(list.items, child, &buf);
+    try std.testing.expectEqualStrings("/demo/a/src", path);
+
+    const root_src = findItem(list.items, 0, "src") orelse return error.TestUnexpectedResult;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = try state.buildDeletePath(list.items, root_src, &root_buf);
+    try std.testing.expectEqualStrings("/demo/src", root_path);
+}
+
+test "State: expanded grandchild delete path includes every ancestor" {
+    const allocator = std.testing.allocator;
+    var b_children = [_]types.DirEntry{
+        makeEntry("src", 30, &.{}),
+    };
+    var a_children = [_]types.DirEntry{
+        makeEntry("b", 30, &b_children),
+    };
+    var root_children = [_]types.DirEntry{
+        makeEntry("a", 30, &a_children),
+        makeEntry("src", 10, &.{}),
+    };
+    const root = makeEntry("demo", 40, &root_children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+    try state.expanded.put(@intFromPtr(&a_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+
+    const grandchild = findItem(list.items, 2, "src") orelse return error.TestUnexpectedResult;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try state.buildDeletePath(list.items, grandchild, &buf);
+    try std.testing.expectEqualStrings("/demo/a/b/src", path);
+}
+
+test "State: drill-down plus expanded child delete path" {
+    const allocator = std.testing.allocator;
+    var b_children = [_]types.DirEntry{
+        makeEntry("src", 30, &.{}),
+    };
+    var a_children = [_]types.DirEntry{
+        makeEntry("b", 30, &b_children),
+    };
+    var root_children = [_]types.DirEntry{
+        makeEntry("a", 30, &a_children),
+    };
+    const root = makeEntry("demo", 30, &root_children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+
+    try state.root_stack.append(allocator, &root_children[0]);
+    try state.expanded.put(@intFromPtr(&a_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+
+    const child = findItem(list.items, 1, "src") orelse return error.TestUnexpectedResult;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try state.buildDeletePath(list.items, child, &buf);
+    try std.testing.expectEqualStrings("/demo/a/b/src", path);
+}
+
+test "deleteItem: expanded child removes that directory, not a same-named root entry" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("a/src");
+    try tmp.dir.makePath("src");
+    {
+        var nested = try tmp.dir.openDir("a/src", .{});
+        defer nested.close();
+        const f = try nested.createFile("big", .{});
+        defer f.close();
+        try f.writeAll("x");
+    }
+    {
+        var sibling = try tmp.dir.openDir("src", .{});
+        defer sibling.close();
+        const f = try sibling.createFile("IMPORTANT.txt", .{});
+        defer f.close();
+        try f.writeAll("keep");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath(".", &path_buf);
+
+    var a_children = [_]types.DirEntry{
+        makeEntry("src", 2_000_000, &.{}),
+    };
+    var root_children = [_]types.DirEntry{
+        makeEntry("a", 2_000_000, &a_children),
+        makeEntry("src", 100, &.{}),
+    };
+    const root = makeEntry("demo", 2_000_100, &root_children);
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+
+    const child = findItem(list.items, 1, "src") orelse return error.TestUnexpectedResult;
+    try state.deleteItem(list.items, child);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir("a/src", .{}));
+    var kept = try tmp.dir.openDir("src", .{});
+    defer kept.close();
+    const important = try kept.openFile("IMPORTANT.txt", .{});
+    important.close();
 }
 
 test "State: buildCurrentPath with drill-down" {
