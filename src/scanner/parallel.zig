@@ -33,25 +33,22 @@ fn sizeDescending(_: void, a: types.DirEntry, b: types.DirEntry) bool {
 }
 
 /// ScanNode ツリーをサイズ降順ソート済みの DirEntry ツリーに変換する。
-/// sizes は各ノードの直接ファイルサイズのみを持つため、まず伝播が必要。
+/// sizes は各ノードの直接ファイルサイズのみを持つため、子の分はここで足す。
+/// `depth` はルートを 0 とする。親チェーンは辿らない。
 fn buildDirEntry(
     allocator: std.mem.Allocator,
     node: *worker_mod.ScanNode,
+    depth: u32,
 ) std.mem.Allocator.Error!types.DirEntry {
-    // 子ノードを再帰的に変換
+    const child_depth: u32 = if (depth >= 255) 255 else depth + 1;
     var children_list: std.ArrayList(types.DirEntry) = .{};
-    {
-        node.children_mutex.lock();
-        const child_nodes = node.children.items;
-        node.children_mutex.unlock();
-        for (child_nodes) |child| {
-            const child_entry = try buildDirEntry(allocator, child);
-            try children_list.append(allocator, child_entry);
-        }
+    for (node.children.items) |child| {
+        const child_entry = try buildDirEntry(allocator, child, child_depth);
+        try children_list.append(allocator, child_entry);
     }
 
     // 子の合計サイズをこのノードに加算
-    var subtotal: u64 = node.total_size.load(.monotonic);
+    var subtotal: u64 = node.total_size;
     // 配下ファイルの最大 mtime。ディレクトリ inode の mtime は使わない。
     var content_mtime: i64 = node.mtime;
     for (children_list.items) |child| {
@@ -63,24 +60,14 @@ fn buildDirEntry(
     std.sort.block(types.DirEntry, children_list.items, {}, sizeDescending);
 
     // dir_count: 直接子ディレクトリ数 + 子孫の dir_count
-    var total_dir_count: u32 = node.dir_count.load(.monotonic);
-    var total_file_count: u32 = node.file_count.load(.monotonic);
+    var total_dir_count: u32 = node.dir_count;
+    var total_file_count: u32 = node.file_count;
     for (children_list.items) |child| {
         total_dir_count += child.dir_count;
         total_file_count += child.file_count;
     }
 
     const name_copy = try allocator.dupe(u8, node.name);
-    const depth_u8: u8 = blk: {
-        // depth を計算するため親チェーンを辿る
-        var d: u32 = 0;
-        var p: ?*worker_mod.ScanNode = node.parent;
-        while (p != null) : (p = p.?.parent) {
-            d += 1;
-            if (d >= 255) break;
-        }
-        break :blk @intCast(@min(d, 255));
-    };
 
     return types.DirEntry{
         .name = name_copy.ptr,
@@ -89,19 +76,11 @@ fn buildDirEntry(
         .file_count = total_file_count,
         .dir_count = total_dir_count,
         .children = try children_list.toOwnedSlice(allocator),
-        .depth = depth_u8,
+        .depth = @intCast(@min(depth, 255)),
         .mtime = content_mtime,
         .dev = node.dev,
         .ino = node.ino,
     };
-}
-
-/// ルートの名前とノードだけを解放する。
-/// 子ノードはワーカーごとのアリーナが持ち、スキャン終了時にまとめて捨てる。
-fn releaseRoot(allocator: std.mem.Allocator, root_node: *worker_mod.ScanNode) void {
-    allocator.free(root_node.path);
-    allocator.free(root_node.name);
-    allocator.destroy(root_node);
 }
 
 const SpawnWorkerFn = *const fn (*worker_mod.WorkerContext) std.Thread.SpawnError!std.Thread;
@@ -161,20 +140,24 @@ pub fn scan(
     const basename = std.fs.path.basename(real_path);
     const root_name = if (basename.len == 0) "." else basename;
 
-    // ルートScanNodeを確保 (パスと名前はallocatorで複製)
-    const root_path = try allocator.dupe(u8, real_path);
-    const root_name_copy = try allocator.dupe(u8, root_name);
-    const root_node = try allocator.create(worker_mod.ScanNode);
-    root_node.* = .{ .name = root_name_copy, .path = root_path };
-    defer releaseRoot(allocator, root_node);
+    // 結果の DirEntry だけを呼び出し側のアロケータに書く。
+    // ノード、フルパス、キュー、inode 集合はスキャン用アリーナに置き、
+    // この関数が返る前に捨てる。呼び出し側が ArenaAllocator でも残らない。
+    var scan_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scan_arena.deinit();
+    var ts_allocator = std.heap.ThreadSafeAllocator{ .child_allocator = scan_arena.allocator() };
+    const scan_allocator = ts_allocator.allocator();
 
-    // キューと inode 集合だけが共有アロケータを使う。
+    const root_path = try scan_allocator.dupe(u8, real_path);
+    const root_name_copy = try scan_allocator.dupe(u8, root_name);
+    const root_node = try scan_allocator.create(worker_mod.ScanNode);
+    root_node.* = .{ .name = root_name_copy, .path = root_path };
+
     // ディレクトリノードはワーカーごとのアリーナに置き、全確保を直列化しない。
-    var ts_allocator = std.heap.ThreadSafeAllocator{ .child_allocator = allocator };
-    const shared_allocator = ts_allocator.allocator();
+    // キューと inode 集合はスキャン用アリーナを mutex 経由で共有する。
 
     // WorkQueue を初期化してルートをエンキュー
-    var q = queue_mod.WorkQueue.init(shared_allocator);
+    var q = queue_mod.WorkQueue.init(scan_allocator);
     defer q.deinit();
     defer {
         q.close();
@@ -187,19 +170,19 @@ pub fn scan(
     root_handed_off = true;
 
     // ハードリンクはワーカー間で 1 つの集合を共有し、inode ごとにサイズを 1 回だけ足す。
-    var hardlinks = worker_mod.HardlinkSet.init(shared_allocator);
+    var hardlinks = worker_mod.HardlinkSet.init(scan_allocator);
     defer hardlinks.deinit();
 
     // ディレクトリシンボリックリンクのループ検出。ルートへ戻るリンクを打ち切るため、
     // スキャン開始前にルートの (dev, ino) を訪問済みにする。
-    var visited = worker_mod.VisitedSet.init(shared_allocator);
+    var visited = worker_mod.VisitedSet.init(scan_allocator);
     defer visited.deinit();
     _ = try visited.claim(root_stat.dev, root_stat.ino);
 
     // ワーカーコンテキスト
     var ctx = worker_mod.WorkerContext{
         .queue = &q,
-        .allocator = shared_allocator,
+        .allocator = scan_allocator,
         .root_dev = root_stat.dev,
         .follow_symlinks = options.follow_symlinks,
         .cross_mount = options.cross_mount,
@@ -213,10 +196,8 @@ pub fn scan(
     // ワーカー数: 未指定なら min(CPU コア数, 8)。指定値は上限でクランプする。
     const thread_count = jobs_limit.resolveThreadCount(options.jobs);
 
-    const arenas = try allocator.alloc(std.heap.ArenaAllocator, thread_count);
-    defer allocator.free(arenas);
-    const thread_allocs = try allocator.alloc(std.mem.Allocator, thread_count);
-    defer allocator.free(thread_allocs);
+    const arenas = try scan_allocator.alloc(std.heap.ArenaAllocator, thread_count);
+    const thread_allocs = try scan_allocator.alloc(std.mem.Allocator, thread_count);
     for (arenas, thread_allocs) |*arena, *slot| {
         arena.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         slot.* = arena.allocator();
@@ -224,8 +205,7 @@ pub fn scan(
     defer for (arenas) |*arena| arena.deinit();
     ctx.thread_allocators = thread_allocs;
 
-    const threads = try allocator.alloc(std.Thread, thread_count);
-    defer allocator.free(threads);
+    const threads = try scan_allocator.alloc(std.Thread, thread_count);
     const started = startWorkers(threads, &q, &ctx, spawnScanWorker) catch |err| {
         // startWorkers が起動済みスレッドを join する。ノードはアリーナの defer が捨てる。
         std.debug.print("error: failed to start worker threads: {s}\n", .{@errorName(err)});
@@ -239,8 +219,8 @@ pub fn scan(
         t.join();
     }
 
-    // DirEntry ツリーを構築
-    const root_entry = try buildDirEntry(allocator, root_node);
+    // DirEntry ツリーを結果用アロケータへ写す。スキャン用アリーナは defer で捨てる。
+    const root_entry = try buildDirEntry(allocator, root_node, 0);
     const perm_errors = ctx.perm_errors.load(.monotonic);
     const skip_errors = ctx.skip_errors.load(.monotonic);
 

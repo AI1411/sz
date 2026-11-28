@@ -215,6 +215,7 @@ fn buildItemList(
     deleted_set: *const std.AutoHashMap(usize, void),
     sort_mode: SortMode,
     parent_index: ?usize,
+    sort_cache: ?*SortCache,
 ) !void {
     const my_index = list.items.len;
     const ptr_key = @intFromPtr(entry);
@@ -227,8 +228,15 @@ fn buildItemList(
         .parent_index = parent_index,
     });
     if (expanded and entry.children.len > 0) {
-        const indices = try sortedChildIndices(allocator, entry.children, sort_mode);
-        defer allocator.free(indices);
+        var owned_indices: ?[]usize = null;
+        defer if (owned_indices) |owned| allocator.free(owned);
+        const indices: []const usize = if (sort_cache) |cache|
+            try cache.order(allocator, entry, sort_mode)
+        else blk: {
+            const owned = try sortedChildIndices(allocator, entry.children, sort_mode);
+            owned_indices = owned;
+            break :blk owned;
+        };
 
         // 削除済みを除いた表示件数を先にカウント
         var visible: usize = 0;
@@ -241,7 +249,7 @@ fn buildItemList(
             const child = &entry.children[idx];
             if (deleted_set.contains(@intFromPtr(child))) continue;
             vi += 1;
-            try buildItemList(allocator, list, child, depth + 1, vi == visible, expanded_set, deleted_set, sort_mode, my_index);
+            try buildItemList(allocator, list, child, depth + 1, vi == visible, expanded_set, deleted_set, sort_mode, my_index, sort_cache);
         }
     }
 }
@@ -256,6 +264,41 @@ fn writeExpandedPath(list: []const Item, index: usize, w: anytype) !void {
 }
 
 // ─── 状態 ─────────────────────────────────────────────────────────────────────
+
+/// ディレクトリごとのソート済み子インデックス。ソートモードが変わるまで残す。
+const SortCache = struct {
+    mode: SortMode = .size,
+    entries: std.AutoHashMap(usize, []usize),
+
+    fn deinit(self: *SortCache, allocator: std.mem.Allocator) void {
+        self.clear(allocator);
+        self.entries.deinit();
+    }
+
+    fn clear(self: *SortCache, allocator: std.mem.Allocator) void {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| allocator.free(entry.value_ptr.*);
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn order(
+        self: *SortCache,
+        allocator: std.mem.Allocator,
+        entry: *const types.DirEntry,
+        mode: SortMode,
+    ) ![]const usize {
+        if (self.mode != mode) {
+            self.clear(allocator);
+            self.mode = mode;
+        }
+        const key = @intFromPtr(entry);
+        if (self.entries.get(key)) |cached| return cached;
+        const indices = try sortedChildIndices(allocator, entry.children, mode);
+        errdefer allocator.free(indices);
+        try self.entries.put(key, indices);
+        return indices;
+    }
+};
 
 const State = struct {
     allocator: std.mem.Allocator,
@@ -276,6 +319,11 @@ const State = struct {
     /// 直近の削除失敗メッセージ。status_len == 0 なら未設定。
     status_buf: [384]u8 = undefined,
     status_len: usize = 0,
+    /// 展開中ディレクトリのソート結果。ソートモードか削除で捨てる。
+    sort_cache: SortCache,
+    /// 画面用のフラットリスト。展開・ドリル・ソート・削除のときだけ作り直す。
+    items: std.ArrayList(Item) = .{},
+    items_valid: bool = false,
 
     fn init(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_base_path: []const u8) !State {
         var stack: std.ArrayList(*const types.DirEntry) = .{};
@@ -289,6 +337,7 @@ const State = struct {
             .sort_mode = .size,
             .confirm_delete = false,
             .scan_base_path = scan_base_path,
+            .sort_cache = .{ .entries = std.AutoHashMap(usize, []usize).init(allocator) },
         };
     }
 
@@ -318,19 +367,47 @@ const State = struct {
         self.root_stack.deinit(self.allocator);
         self.expanded.deinit();
         self.deleted.deinit();
+        self.sort_cache.deinit(self.allocator);
+        self.items.deinit(self.allocator);
     }
 
     fn currentRoot(self: *const State) *const types.DirEntry {
         return self.root_stack.items[self.root_stack.items.len - 1];
     }
 
-    /// フラットリストを構築して返す (呼び出し元が deinit する責任を持つ)
-    fn buildList(self: *const State) !std.ArrayList(Item) {
-        var list: std.ArrayList(Item) = .{};
-        const root = self.currentRoot();
+    fn invalidateItems(self: *State) void {
+        self.items_valid = false;
+    }
 
-        const indices = try sortedChildIndices(self.allocator, root.children, self.sort_mode);
-        defer self.allocator.free(indices);
+    /// キャッシュが無効なときだけフラットリストを作り直す。
+    fn visibleItems(self: *State) ![]const Item {
+        if (self.items_valid) return self.items.items;
+        self.items.clearRetainingCapacity();
+        try self.fillItems(&self.items);
+        self.items_valid = true;
+        return self.items.items;
+    }
+
+    fn clampCursor(self: *State) !void {
+        const list = try self.visibleItems();
+        if (list.len == 0) {
+            self.cursor = 0;
+        } else if (self.cursor >= list.len) {
+            self.cursor = list.len - 1;
+        }
+    }
+
+    /// フラットリストを構築して返す (呼び出し元が deinit する責任を持つ)
+    fn buildList(self: *State) !std.ArrayList(Item) {
+        var list: std.ArrayList(Item) = .{};
+        errdefer list.deinit(self.allocator);
+        try self.fillItems(&list);
+        return list;
+    }
+
+    fn fillItems(self: *State, list: *std.ArrayList(Item)) !void {
+        const root = self.currentRoot();
+        const indices = try self.sort_cache.order(self.allocator, root, self.sort_mode);
 
         var visible: usize = 0;
         for (indices) |idx| {
@@ -342,9 +419,8 @@ const State = struct {
             const child = &root.children[idx];
             if (self.deleted.contains(@intFromPtr(child))) continue;
             vi += 1;
-            try buildItemList(self.allocator, &list, child, 0, vi == visible, &self.expanded, &self.deleted, self.sort_mode, null);
+            try buildItemList(self.allocator, list, child, 0, vi == visible, &self.expanded, &self.deleted, self.sort_mode, null, &self.sort_cache);
         }
-        return list;
     }
 
     /// 現在ディレクトリの絶対パスをバッファに書き込み、スライスを返す。
@@ -756,12 +832,11 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
     defer frame_buf.deinit(allocator);
 
     while (true) {
-        var list = try state.buildList();
-        defer list.deinit(allocator);
+        const list = try state.visibleItems();
 
         const term_rows = getTerminalRows();
         frame_buf.clearRetainingCapacity();
-        try render(frame_buf.writer(allocator), &state, list.items, term_rows);
+        try render(frame_buf.writer(allocator), &state, list, term_rows);
         try std.fs.File.stdout().writeAll(frame_buf.items);
 
         const key = try readKey();
@@ -774,16 +849,13 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
             switch (key) {
                 .confirm_yes => {
                     state.confirm_delete = false;
-                    if (list.items.len > 0) {
-                        const removed = try state.deleteItem(list.items, state.cursor);
+                    if (list.len > 0) {
+                        const removed = try state.deleteItem(list, state.cursor);
                         if (removed) {
-                            var new_list = try state.buildList();
-                            defer new_list.deinit(allocator);
-                            if (new_list.items.len > 0 and state.cursor >= new_list.items.len) {
-                                state.cursor = new_list.items.len - 1;
-                            } else if (new_list.items.len == 0) {
-                                state.cursor = 0;
-                            }
+                            // 親のサイズが変わるので、ソート順も一覧も作り直す。
+                            state.sort_cache.clear(state.allocator);
+                            state.invalidateItems();
+                            try state.clampCursor();
                         }
                     }
                 },
@@ -806,14 +878,14 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
             },
 
             .down => {
-                if (list.items.len > 0 and state.cursor < list.items.len - 1) {
+                if (list.len > 0 and state.cursor < list.len - 1) {
                     state.cursor += 1;
                 }
             },
 
             .enter => {
-                if (list.items.len == 0) continue;
-                const item = list.items[state.cursor];
+                if (list.len == 0) continue;
+                const item = list[state.cursor];
                 if (item.entry.children.len == 0) continue;
 
                 const key_val = @intFromPtr(item.entry);
@@ -824,22 +896,19 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                     // 未展開 → 展開する
                     try state.expanded.put(key_val, {});
                 }
-                // カーソル位置をリストのサイズに収める
-                var new_list = try state.buildList();
-                defer new_list.deinit(allocator);
-                if (state.cursor >= new_list.items.len and new_list.items.len > 0) {
-                    state.cursor = new_list.items.len - 1;
-                }
+                state.invalidateItems();
+                try state.clampCursor();
             },
 
             .right => {
                 // ドリルダウン: 選択中のエントリをルートに変更
-                if (list.items.len == 0) continue;
-                const item = list.items[state.cursor];
+                if (list.len == 0) continue;
+                const item = list[state.cursor];
                 if (item.entry.children.len == 0) continue;
                 try state.root_stack.append(allocator, item.entry);
                 state.cursor = 0;
                 state.expanded.clearRetainingCapacity();
+                state.invalidateItems();
             },
 
             .left => {
@@ -848,6 +917,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                     _ = state.root_stack.pop();
                     state.cursor = 0;
                     state.expanded.clearRetainingCapacity();
+                    state.invalidateItems();
                 }
             },
 
@@ -855,11 +925,12 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 // ソートモードをサイクル: size → name → files → size
                 state.sort_mode = state.sort_mode.next();
                 state.cursor = 0;
+                state.invalidateItems();
             },
 
             .delete => {
                 // 削除確認ダイアログを表示
-                if (list.items.len > 0) {
+                if (list.len > 0) {
                     state.confirm_delete = true;
                 }
             },
@@ -916,7 +987,7 @@ test "buildItemList: flat entries (no expansion)" {
     defer list.deinit(allocator);
 
     for (root.children, 0..) |*child, i| {
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null, null);
     }
 
     // 展開なしなので a, b の2項目のみ
@@ -947,7 +1018,7 @@ test "buildItemList: expanded entry shows children" {
     defer list.deinit(allocator);
 
     for (root.children, 0..) |*child, i| {
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null, null);
     }
 
     // parent + child1 の2項目
@@ -977,7 +1048,7 @@ test "buildItemList: deleted entry is skipped" {
 
     for (root.children, 0..) |*child, i| {
         if (deleted.contains(@intFromPtr(child))) continue;
-        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null);
+        try buildItemList(allocator, &list, child, 0, i == root.children.len - 1, &expanded, &deleted, .size, null, null);
     }
 
     try std.testing.expectEqual(@as(usize, 1), list.items.len);
@@ -1030,6 +1101,61 @@ test "State: init and currentRoot" {
     try std.testing.expectEqual(@as(usize, 0), state.cursor);
     try std.testing.expectEqual(SortMode.size, state.sort_mode);
     try std.testing.expect(!state.confirm_delete);
+}
+
+test "State: visible list stays cached until expansion changes" {
+    const allocator = std.testing.allocator;
+    var grandchildren = [_]types.DirEntry{
+        makeEntry("child", 5, &.{}),
+    };
+    var children = [_]types.DirEntry{
+        makeEntry("parent", 5, &grandchildren),
+    };
+    const root = makeEntry(".", 5, &children);
+    var state = try State.init(allocator, &root, ".");
+    defer state.deinit();
+
+    const before = (try state.visibleItems()).len;
+    try std.testing.expectEqual(@as(usize, 1), before);
+    try std.testing.expectEqual(before, (try state.visibleItems()).len);
+
+    try state.expanded.put(@intFromPtr(&children[0]), {});
+    try std.testing.expectEqual(before, (try state.visibleItems()).len);
+
+    state.invalidateItems();
+    try std.testing.expectEqual(@as(usize, 2), (try state.visibleItems()).len);
+}
+
+test "State: sort indices are reused until the sort mode changes" {
+    const allocator = std.testing.allocator;
+    var children = [_]types.DirEntry{
+        makeEntry("b", 20, &.{}),
+        makeEntry("a", 10, &.{}),
+    };
+    const root = makeEntry(".", 30, &children);
+    var state = try State.init(allocator, &root, ".");
+    defer state.deinit();
+
+    var first = try state.buildList();
+    defer first.deinit(allocator);
+    try std.testing.expectEqualStrings("b", first.items[0].entry.nameSlice());
+    const key = @intFromPtr(&root);
+    const cached_ptr = state.sort_cache.entries.get(key).?.ptr;
+
+    var second = try state.buildList();
+    defer second.deinit(allocator);
+    try std.testing.expectEqual(cached_ptr, state.sort_cache.entries.get(key).?.ptr);
+    try std.testing.expectEqualStrings("b", second.items[0].entry.nameSlice());
+
+    state.sort_mode = .name;
+    var by_name = try state.buildList();
+    defer by_name.deinit(allocator);
+    try std.testing.expectEqualStrings("a", by_name.items[0].entry.nameSlice());
+    const name_ptr = state.sort_cache.entries.get(key).?.ptr;
+    var by_name_again = try state.buildList();
+    defer by_name_again.deinit(allocator);
+    try std.testing.expectEqual(name_ptr, state.sort_cache.entries.get(key).?.ptr);
+    try std.testing.expectEqualStrings("a", by_name_again.items[0].entry.nameSlice());
 }
 
 test "State: drill-down and back" {

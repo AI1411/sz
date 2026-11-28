@@ -340,25 +340,23 @@ pub fn save(
     };
 
     if (std.mem.eql(u8, save_path, "-")) {
-        var out: std.ArrayList(u8) = .{};
-        defer out.deinit(allocator);
-        try json_export.render(out.writer(allocator), allocator, root, opts);
-        try std.fs.File.stdout().writeAll(out.items);
+        var stdout_buffer: [8192]u8 = undefined;
+        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+        try json_export.render(&stdout_writer.interface, allocator, root, opts);
+        try stdout_writer.interface.flush();
         return;
     }
 
-    var out: std.ArrayList(u8) = .{};
-    defer out.deinit(allocator);
-    try json_export.render(out.writer(allocator), allocator, root, opts);
-
     // createFile はリンクを辿って既存ファイルを切り詰める。一時ファイルへ書いて
     // rename すると、リンク先ではなく保存パス自体が置き換わる。
-    var write_buf: [4096]u8 = undefined;
+    // JSON は一時ファイルのバッファへ直接書き、全文をメモリに溜めない。
+    var write_buf: [8192]u8 = undefined;
     var atomic_file = try std.fs.cwd().atomicFile(save_path, .{
         .write_buffer = &write_buf,
     });
     defer atomic_file.deinit();
-    try atomic_file.file_writer.interface.writeAll(out.items);
+    try json_export.render(&atomic_file.file_writer.interface, allocator, root, opts);
+    try atomic_file.file_writer.interface.flush();
     try atomic_file.finish();
 }
 
