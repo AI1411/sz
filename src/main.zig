@@ -15,7 +15,7 @@ const json_export = @import("json_export");
 const csv_export = @import("csv_export");
 const snapshot = @import("snapshot");
 
-const version_str = "0.1.0";
+const version_str = "0.1.1";
 
 const help_text =
     \\sz - directory size visualizer
