@@ -1,17 +1,17 @@
 class Sz < Formula
   desc "Fast directory size visualizer with TUI mode"
   homepage "https://github.com/AI1411/sz"
-  version "0.1.0"
+  version "0.1.2"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/AI1411/sz/releases/download/v#{version}/sz-macos-arm64.tar.gz"
-      sha256 "8e3222523c524b00130e1c4c0265248f33e54f88d5114fcc69502193b60a1cd2"
+      sha256 "7a11d83485bb34a533e02510b9615175b3e7a1a32887ad21ffd91a72a93782b7"
     end
     on_intel do
       url "https://github.com/AI1411/sz/releases/download/v#{version}/sz-macos-x86_64.tar.gz"
-      sha256 "ff1b1d592d3da4e9ff6037dd458a59fd044585d8394f2d6aec7385e1cfe88670"
+      sha256 "1007e1182d25f121d0a1c15d8ab1aed992628f4989e201e5d16a8429d02d30d4"
     end
   end
 
