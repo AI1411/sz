@@ -272,6 +272,9 @@ const State = struct {
     confirm_delete: bool,
     /// スキャンのベースパス (絶対パス)
     scan_base_path: []const u8,
+    /// 直近の削除失敗メッセージ。status_len == 0 なら未設定。
+    status_buf: [384]u8 = undefined,
+    status_len: usize = 0,
 
     fn init(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_base_path: []const u8) !State {
         var stack: std.ArrayList(*const types.DirEntry) = .{};
@@ -286,6 +289,28 @@ const State = struct {
             .confirm_delete = false,
             .scan_base_path = scan_base_path,
         };
+    }
+
+    fn clearStatus(self: *State) void {
+        self.status_len = 0;
+    }
+
+    fn statusMessage(self: *const State) ?[]const u8 {
+        if (self.status_len == 0) return null;
+        return self.status_buf[0..self.status_len];
+    }
+
+    fn setDeleteError(self: *State, err: anyerror, path: []const u8) void {
+        const header = std.fmt.bufPrint(&self.status_buf, "delete failed ({s}): ", .{@errorName(err)}) catch {
+            const fallback = "delete failed";
+            @memcpy(self.status_buf[0..fallback.len], fallback);
+            self.status_len = fallback.len;
+            return;
+        };
+        const room = self.status_buf.len - header.len;
+        const n = @min(path.len, room);
+        @memcpy(self.status_buf[header.len..][0..n], path[0..n]);
+        self.status_len = header.len + n;
     }
 
     fn deinit(self: *State) void {
@@ -354,18 +379,96 @@ const State = struct {
         return fbs.getWritten();
     }
 
-    /// 選択中アイテムをファイルシステムから削除し、削除済み集合に入れる。
-    fn deleteItem(self: *State, list: []const Item, index: usize) !void {
+    /// 選択中アイテムをファイルシステムから削除する。
+    /// 失敗した項目は一覧に残し、フッタ用のエラーを残して false を返す。
+    /// 成功時は削除済みにし、親とルートのサイズ・件数を減算して true を返す。
+    fn deleteItem(self: *State, list: []const Item, index: usize) !bool {
         var full_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const full_path = try self.buildDeletePath(list, index, &full_path_buf);
-        std.fs.deleteFileAbsolute(full_path) catch |e| {
-            if (e == error.IsDir) {
-                std.fs.deleteTreeAbsolute(full_path) catch {};
-            }
+        const kind = classifyAbsolute(full_path) catch |err| {
+            self.setDeleteError(err, full_path);
+            return false;
         };
+        const delete_result = switch (kind) {
+            .dir => std.fs.deleteTreeAbsolute(full_path),
+            .file => std.fs.deleteFileAbsolute(full_path),
+        };
+        delete_result catch |err| {
+            self.setDeleteError(err, full_path);
+            return false;
+        };
+
         try self.deleted.put(@intFromPtr(list[index].entry), {});
+        self.applyRemoval(list, index, kind);
+        self.clearStatus();
+        return true;
+    }
+
+    /// 削除したエントリのサイズと件数を、展開中の親とドリルダウンの祖先から引く。
+    fn applyRemoval(self: *State, list: []const Item, index: usize, kind: EntryKind) void {
+        const entry = list[index].entry;
+        const delta = SizeCounts{
+            .size = entry.total_size,
+            .files = switch (kind) {
+                .file => entry.file_count +| 1,
+                .dir => entry.file_count,
+            },
+            .dirs = switch (kind) {
+                .dir => entry.dir_count +| 1,
+                .file => entry.dir_count,
+            },
+        };
+
+        var parent = list[index].parent_index;
+        while (parent) |idx| {
+            subtractCounts(list[idx].entry, delta);
+            parent = list[idx].parent_index;
+        }
+        for (self.root_stack.items) |ancestor| {
+            if (isListedAncestor(list, index, ancestor)) continue;
+            subtractCounts(ancestor, delta);
+        }
     }
 };
+
+const EntryKind = enum { file, dir };
+
+const SizeCounts = struct {
+    size: u64,
+    files: u32,
+    dirs: u32,
+};
+
+/// 削除前に lstat 相当で実体の種別を確認する。シンボリックリンクは辿らない。
+fn classifyAbsolute(path: []const u8) !EntryKind {
+    const parent_path = std.fs.path.dirname(path) orelse return error.FileNotFound;
+    const name = std.fs.path.basename(path);
+    if (name.len == 0) return error.FileNotFound;
+
+    var parent = try std.fs.openDirAbsolute(parent_path, .{});
+    defer parent.close();
+    const st = try posix.fstatat(parent.fd, name, posix.AT.SYMLINK_NOFOLLOW);
+    if (posix.S.ISDIR(st.mode)) return .dir;
+    if (posix.S.ISREG(st.mode) or posix.S.ISLNK(st.mode)) return .file;
+    return error.UnsupportedDelete;
+}
+
+fn subtractCounts(entry: *const types.DirEntry, delta: SizeCounts) void {
+    // スキャン木は呼び出し側の可変メモリ。TUI は const 参照で保持している。
+    const node = @constCast(entry);
+    node.total_size = node.total_size -| delta.size;
+    node.file_count = node.file_count -| delta.files;
+    node.dir_count = node.dir_count -| delta.dirs;
+}
+
+fn isListedAncestor(list: []const Item, index: usize, entry: *const types.DirEntry) bool {
+    var cursor = list[index].parent_index;
+    while (cursor) |idx| {
+        if (list[idx].entry == entry) return true;
+        cursor = list[idx].parent_index;
+    }
+    return false;
+}
 
 // ─── レンダリング ─────────────────────────────────────────────────────────────
 
@@ -471,11 +574,21 @@ fn render(writer: anytype, state: *const State, list: []const Item, term_rows: u
     try writer.writeAll(esc.reset);
     try writer.writeByte('\n');
 
-    // 削除確認ダイアログ (オーバーレイ表示)
+    if (state.statusMessage()) |msg| {
+        try writer.writeAll(esc.bold ++ esc.fg_red);
+        try writer.print("  {s}\n", .{msg});
+        try writer.writeAll(esc.reset);
+    }
+
+    // 削除確認ダイアログ (オーバーレイ表示)。フルパスとサイズを出して取り違えを防ぐ。
     if (state.confirm_delete and list.len > 0) {
         const item = list[state.cursor];
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = state.buildDeletePath(list, state.cursor, &path_buf) catch item.entry.nameSlice();
+        var size_buf: [16]u8 = undefined;
+        const size_str = size_fmt.fmt(&size_buf, item.entry.total_size);
         try writer.writeAll(esc.bold ++ esc.fg_red);
-        try writer.print("\n  Delete '{s}'? [y/N] ", .{item.entry.nameSlice()});
+        try writer.print("\n  Delete {s} ({s})? [y/N] ", .{ path, size_str });
         try writer.writeAll(esc.reset);
     }
 }
@@ -542,20 +655,24 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
 
         const key = try readKey();
 
+        // 表示済みのエラーは次の操作で消す。削除に失敗したときは直後に再設定する。
+        if (key != .unknown) state.clearStatus();
+
         // ─── 削除確認モード中のキー処理 ─────────────────────────────────────
         if (state.confirm_delete) {
             switch (key) {
                 .confirm_yes => {
                     state.confirm_delete = false;
                     if (list.items.len > 0) {
-                        try state.deleteItem(list.items, state.cursor);
-                        // カーソル位置を調整
-                        var new_list = try state.buildList();
-                        defer new_list.deinit(allocator);
-                        if (new_list.items.len > 0 and state.cursor >= new_list.items.len) {
-                            state.cursor = new_list.items.len - 1;
-                        } else if (new_list.items.len == 0) {
-                            state.cursor = 0;
+                        const removed = try state.deleteItem(list.items, state.cursor);
+                        if (removed) {
+                            var new_list = try state.buildList();
+                            defer new_list.deinit(allocator);
+                            if (new_list.items.len > 0 and state.cursor >= new_list.items.len) {
+                                state.cursor = new_list.items.len - 1;
+                            } else if (new_list.items.len == 0) {
+                                state.cursor = 0;
+                            }
                         }
                     }
                 },
@@ -938,7 +1055,7 @@ test "deleteItem: expanded child removes that directory, not a same-named root e
         makeEntry("a", 2_000_000, &a_children),
         makeEntry("src", 100, &.{}),
     };
-    const root = makeEntry("demo", 2_000_100, &root_children);
+    var root = makeEntry("demo", 2_000_100, &root_children);
     var state = try State.init(allocator, &root, base);
     defer state.deinit();
 
@@ -947,7 +1064,7 @@ test "deleteItem: expanded child removes that directory, not a same-named root e
     defer list.deinit(allocator);
 
     const child = findItem(list.items, 1, "src") orelse return error.TestUnexpectedResult;
-    try state.deleteItem(list.items, child);
+    try std.testing.expect(try state.deleteItem(list.items, child));
 
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir("a/src", .{}));
     var kept = try tmp.dir.openDir("src", .{});
@@ -973,4 +1090,176 @@ test "State: buildCurrentPath with drill-down" {
     try state.root_stack.append(allocator, &children[0]);
     const path1 = try state.buildCurrentPath(&buf);
     try std.testing.expectEqualStrings("/base/path/subdir", path1);
+}
+
+fn renderToString(allocator: std.mem.Allocator, state: *const State, list: []const Item) !std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .{};
+    errdefer out.deinit(allocator);
+    try render(out.writer(allocator), state, list, 24);
+    return out;
+}
+
+test "deleteItem: missing path stays listed and reports the error" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath(".", &path_buf);
+
+    var ghost = makeEntry("ghost", 50, &.{});
+    ghost.file_count = 2;
+    ghost.dir_count = 1;
+    var children = [_]types.DirEntry{ghost};
+    var root = makeEntry("demo", 50, &children);
+    root.file_count = 2;
+    root.dir_count = 2;
+
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+
+    try std.testing.expect(!try state.deleteItem(list.items, 0));
+    try std.testing.expect(!state.deleted.contains(@intFromPtr(&children[0])));
+    try std.testing.expectEqual(@as(u64, 50), root.total_size);
+    try std.testing.expectEqual(@as(u32, 2), root.file_count);
+    try std.testing.expectEqual(@as(u32, 2), root.dir_count);
+    try std.testing.expectEqual(@as(u64, 50), children[0].total_size);
+
+    var again = try state.buildList();
+    defer again.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), again.items.len);
+    try std.testing.expectEqualStrings("ghost", again.items[0].entry.nameSlice());
+
+    var rendered = try renderToString(allocator, &state, again.items);
+    defer rendered.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "delete failed (FileNotFound):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "ghost") != null);
+}
+
+test "deleteItem: permission failure keeps the directory and reports the error" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("locked/victim");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath(".", &path_buf);
+    // 親ディレクトリを書き込み不可にして、削除が AccessDenied になるようにする。
+    try posix.fchmodat(tmp.dir.fd, "locked", 0o555, 0);
+    defer posix.fchmodat(tmp.dir.fd, "locked", 0o755, 0) catch {};
+
+    var victim = makeEntry("victim", 10, &.{});
+    victim.file_count = 1;
+    var locked_children = [_]types.DirEntry{victim};
+    var locked = makeEntry("locked", 10, &locked_children);
+    locked.file_count = 1;
+    locked.dir_count = 1;
+    var root_children = [_]types.DirEntry{locked};
+    var root = makeEntry("demo", 10, &root_children);
+    root.file_count = 1;
+    root.dir_count = 2;
+
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    const idx = findItem(list.items, 1, "victim") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(!try state.deleteItem(list.items, idx));
+    try std.testing.expect(!state.deleted.contains(@intFromPtr(&locked_children[0])));
+    try std.testing.expectEqual(@as(u64, 10), root.total_size);
+    try std.testing.expectEqual(@as(u32, 1), root.file_count);
+    try std.testing.expectEqual(@as(u32, 2), root.dir_count);
+    try std.testing.expectEqual(@as(u64, 10), root_children[0].total_size);
+    try std.testing.expectEqual(@as(u32, 1), root_children[0].dir_count);
+
+    var still = try tmp.dir.openDir("locked/victim", .{});
+    still.close();
+
+    var rendered = try renderToString(allocator, &state, list.items);
+    defer rendered.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "delete failed (AccessDenied):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "victim") != null);
+}
+
+test "deleteItem: success subtracts size and counts from parent and root" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("a/b/c");
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = try tmp.dir.realpath(".", &path_buf);
+
+    var grandchild = makeEntry("c", 20, &.{});
+    grandchild.file_count = 1;
+    var b_children = [_]types.DirEntry{grandchild};
+    var b = makeEntry("b", 50, &b_children);
+    b.file_count = 2;
+    b.dir_count = 1;
+    var a_children = [_]types.DirEntry{b};
+    var a = makeEntry("a", 80, &a_children);
+    a.file_count = 3;
+    a.dir_count = 2;
+    var root_children = [_]types.DirEntry{a};
+    var root = makeEntry("demo", 100, &root_children);
+    root.file_count = 4;
+    root.dir_count = 3;
+
+    var state = try State.init(allocator, &root, base);
+    defer state.deinit();
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+    try state.expanded.put(@intFromPtr(&a_children[0]), {});
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    const idx = findItem(list.items, 2, "c") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(try state.deleteItem(list.items, idx));
+    try std.testing.expect(state.deleted.contains(@intFromPtr(&b_children[0])));
+    try std.testing.expectEqual(@as(usize, 0), state.status_len);
+
+    // b: 50-20, files 2-1, dirs 1-1
+    try std.testing.expectEqual(@as(u64, 30), a_children[0].total_size);
+    try std.testing.expectEqual(@as(u32, 1), a_children[0].file_count);
+    try std.testing.expectEqual(@as(u32, 0), a_children[0].dir_count);
+    // a: 80-20, files 3-1, dirs 2-1
+    try std.testing.expectEqual(@as(u64, 60), root_children[0].total_size);
+    try std.testing.expectEqual(@as(u32, 2), root_children[0].file_count);
+    try std.testing.expectEqual(@as(u32, 1), root_children[0].dir_count);
+    // root: 100-20, files 4-1, dirs 3-1
+    try std.testing.expectEqual(@as(u64, 80), root.total_size);
+    try std.testing.expectEqual(@as(u32, 3), root.file_count);
+    try std.testing.expectEqual(@as(u32, 2), root.dir_count);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir("a/b/c", .{}));
+    var parent = try tmp.dir.openDir("a/b", .{});
+    parent.close();
+
+    var again = try state.buildList();
+    defer again.deinit(allocator);
+    try std.testing.expect(findItem(again.items, 2, "c") == null);
+    try std.testing.expect(findItem(again.items, 1, "b") != null);
+}
+
+test "render: delete confirm shows full path and size" {
+    const allocator = std.testing.allocator;
+    var children = [_]types.DirEntry{
+        makeEntry("a", 40, &.{}),
+    };
+    var root = makeEntry("demo", 40, &children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+    state.confirm_delete = true;
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    var rendered = try renderToString(allocator, &state, list.items);
+    defer rendered.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "Delete /demo/a (40 B)? [y/N]") != null);
 }
