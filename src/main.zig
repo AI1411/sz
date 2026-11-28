@@ -45,7 +45,7 @@ const help_text =
     \\  -x, --cross-mount      Cross mount point boundaries
     \\  -m, --min <SIZE>       Show only entries >= SIZE (e.g. 100MB)
     \\  -M, --max <SIZE>       Show only entries <= SIZE
-    \\      --exclude PATTERN  Exclude entries matching PATTERN (repeatable)
+    \\      --exclude PATTERN  Exclude entries matching PATTERN (repeatable, comma-separated)
     \\      --only PATTERN     Show only entries matching PATTERN (repeatable, comma-separated)
     \\      --preset NAME      Apply preset filter (dev, media, logs)
     \\      --json             Output result as JSON
@@ -59,6 +59,13 @@ const help_text =
     \\  -i, --interactive      Launch interactive TUI mode
     \\  -h, --help             Show this help message
     \\  -V, --version          Show version
+    \\      --                 End options; the next argument is PATH
+    \\
+    \\  --name=value and attached short values (-d2) are accepted. Short flags
+    \\  combine (-Lx). A lone -- ends options, so PATH may start with '-'.
+    \\  --exclude and --only are repeatable and comma-separated. At most 32
+    \\  patterns are accepted, including ones added by --preset. A pattern
+    \\  cannot contain a comma. An option that takes one value cannot be repeated.
     \\
     \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
     \\  --assert-max may be combined with one of those outputs.
@@ -78,6 +85,27 @@ const help_text =
     \\     or --assert-max was exceeded
     \\
 ;
+
+fn applyPreset(parsed: *args_mod.Args) !void {
+    const preset = parsed.preset orelse return;
+    switch (preset) {
+        .dev => {
+            for (preset_mod.dev_exclude) |pat| {
+                try args_mod.pushPattern("--exclude", &parsed.exclude_buf, &parsed.exclude_count, pat);
+            }
+        },
+        .media => {
+            for (preset_mod.media_only) |pat| {
+                try args_mod.pushPattern("--only", &parsed.only_buf, &parsed.only_count, pat);
+            }
+        },
+        .logs => {
+            for (preset_mod.logs_only) |pat| {
+                try args_mod.pushPattern("--only", &parsed.only_buf, &parsed.only_count, pat);
+            }
+        },
+    }
+}
 
 pub fn main() void {
     run() catch |err| {
@@ -113,35 +141,10 @@ fn run() !void {
         parsed.depth = 1;
     }
 
-    // --preset をパターンバッファに展開する
-    if (parsed.preset) |p| {
-        switch (p) {
-            .dev => {
-                for (preset_mod.dev_exclude) |pat| {
-                    if (parsed.exclude_count < args_mod.MAX_PATTERNS) {
-                        parsed.exclude_buf[parsed.exclude_count] = pat;
-                        parsed.exclude_count += 1;
-                    }
-                }
-            },
-            .media => {
-                for (preset_mod.media_only) |pat| {
-                    if (parsed.only_count < args_mod.MAX_PATTERNS) {
-                        parsed.only_buf[parsed.only_count] = pat;
-                        parsed.only_count += 1;
-                    }
-                }
-            },
-            .logs => {
-                for (preset_mod.logs_only) |pat| {
-                    if (parsed.only_count < args_mod.MAX_PATTERNS) {
-                        parsed.only_buf[parsed.only_count] = pat;
-                        parsed.only_count += 1;
-                    }
-                }
-            },
-        }
-    }
+    // --preset をパターンバッファに展開する。上限を超えたら走査前に止める。
+    applyPreset(&parsed) catch |err| switch (err) {
+        error.InvalidArgument => std.process.exit(1),
+    };
 
     // --min / --max をパース
     const min_size: ?u64 = if (parsed.min_size_str) |s| size_fmt.parse(s) catch blk: {
@@ -1098,4 +1101,46 @@ test "dev preset exclude skips directories during scan" {
     try std.testing.expectEqualStrings("src", filtered.children[0].nameSlice());
     try std.testing.expect(filtered.mtime > 0);
     try std.testing.expect(filtered.mtime < now - 30 * 86400);
+}
+
+fn commaPatternList(buf: []u8, count: usize) []const u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (n < count) : (n += 1) {
+        if (n != 0) {
+            buf[i] = ',';
+            i += 1;
+        }
+        buf[i] = 'p';
+        i += 1;
+    }
+    return buf[0..i];
+}
+
+test "dev preset patterns fit in the buffer" {
+    var parsed = try args_mod.parseSlice(&.{"--preset=dev"});
+    try applyPreset(&parsed);
+    try std.testing.expectEqual(@as(u8, @intCast(preset_mod.dev_exclude.len)), parsed.exclude_count);
+    try std.testing.expectEqualStrings("node_modules", parsed.excludePatterns()[0]);
+}
+
+test "preset expansion past the pattern limit is an error" {
+    var buf: [80]u8 = undefined;
+    const overflow = args_mod.MAX_PATTERNS - preset_mod.dev_exclude.len + 1;
+    const patterns = commaPatternList(&buf, overflow);
+    var parsed = try args_mod.parseSlice(&.{ "--exclude", patterns, "--preset", "dev" });
+    try std.testing.expectError(error.InvalidArgument, applyPreset(&parsed));
+
+    var full = try args_mod.parseSlice(&.{ "--preset", "logs" });
+    full.only_count = @intCast(args_mod.MAX_PATTERNS);
+    try std.testing.expectError(error.InvalidArgument, applyPreset(&full));
+}
+
+test "preset expansion at the pattern limit succeeds" {
+    var buf: [80]u8 = undefined;
+    const room = args_mod.MAX_PATTERNS - preset_mod.dev_exclude.len;
+    const patterns = commaPatternList(&buf, room);
+    var parsed = try args_mod.parseSlice(&.{ "--exclude", patterns, "--preset", "dev" });
+    try applyPreset(&parsed);
+    try std.testing.expectEqual(@as(u8, @intCast(args_mod.MAX_PATTERNS)), parsed.exclude_count);
 }

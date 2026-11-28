@@ -4,7 +4,7 @@ const size_fmt = @import("size_fmt");
 
 pub const Preset = enum { dev, media, logs };
 
-/// --exclude / --only に指定できる最大パターン数
+/// --exclude / --only に指定できる最大パターン数。超えたらエラーにする。
 pub const MAX_PATTERNS: usize = 32;
 
 pub const Args = struct {
@@ -65,241 +65,385 @@ const default_path = ".";
 const default_depth: u32 = 3;
 const default_top: u32 = 10;
 
+/// パターンを 1 つ追加する。上限を超えたら error.InvalidArgument。
+pub fn pushPattern(option: []const u8, buf: [][]const u8, count: *u8, pattern: []const u8) !void {
+    if (count.* >= @as(u8, @intCast(buf.len))) {
+        std.debug.print("error: too many {s} patterns (max {d})\n", .{ option, buf.len });
+        return error.InvalidArgument;
+    }
+    buf[count.*] = pattern;
+    count.* += 1;
+}
+
 /// カンマ区切りパターン文字列をバッファに追加する。
-/// バッファが満杯の場合は余分なパターンを無視する。
-fn addPatterns(buf: [][]const u8, count: *u8, pattern: []const u8) void {
+/// 空要素は読み飛ばす。上限を超えたら error.InvalidArgument。
+fn addPatterns(option: []const u8, buf: [][]const u8, count: *u8, pattern: []const u8) !void {
     var start: usize = 0;
     var i: usize = 0;
     while (i <= pattern.len) : (i += 1) {
         if (i == pattern.len or pattern[i] == ',') {
             const seg = pattern[start..i];
-            if (seg.len > 0 and count.* < @as(u8, @intCast(buf.len))) {
-                buf[count.*] = seg;
-                count.* += 1;
-            }
+            if (seg.len > 0) try pushPattern(option, buf, count, seg);
             start = i + 1;
         }
     }
 }
 
-fn parseCore(argv: []const []const u8) !Args {
-    var path: []const u8 = default_path;
-    var path_set = false;
-    var depth: u32 = default_depth;
-    var top: u32 = default_top;
-    var jobs: ?u32 = null;
-    var help: bool = false;
-    var version: bool = false;
-    var flat: bool = false;
-    var follow_links: bool = false;
-    var cross_mount: bool = false;
-    var min_size_str: ?[]const u8 = null;
-    var max_size_str: ?[]const u8 = null;
-    var preset: ?Preset = null;
-    var json: bool = false;
-    var csv: bool = false;
-    var save_path: ?[]const u8 = null;
-    var apparent: bool = false;
-    var older_str: ?[]const u8 = null;
-    var assert_max_str: ?[]const u8 = null;
-    var compare_path: ?[]const u8 = null;
-    var one_level: bool = false;
-    var interactive: bool = false;
-    var exclude_buf: [MAX_PATTERNS][]const u8 = undefined;
-    var exclude_count: u8 = 0;
-    var only_buf: [MAX_PATTERNS][]const u8 = undefined;
-    var only_count: u8 = 0;
+const LongOption = struct {
+    name: []const u8,
+    value: ?[]const u8,
+};
 
-    var i: usize = 0;
-    while (i < argv.len) : (i += 1) {
-        const arg = argv[i];
+/// `--name=value` を名前と値に分ける。`=` が無ければ値は null。
+fn splitLongOption(arg: []const u8) LongOption {
+    var i: usize = 2;
+    while (i < arg.len) : (i += 1) {
+        if (arg[i] == '=') {
+            return .{ .name = arg[0..i], .value = arg[i + 1 ..] };
+        }
+    }
+    return .{ .name = arg, .value = null };
+}
 
-        if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--depth")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a numeric argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            depth = std.fmt.parseInt(u32, argv[i], 10) catch {
-                std.debug.print("error: invalid depth value '{s}'\n", .{argv[i]});
-                return error.InvalidArgument;
-            };
-        } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--top")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a numeric argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            top = std.fmt.parseInt(u32, argv[i], 10) catch {
-                std.debug.print("error: invalid top value '{s}'\n", .{argv[i]});
-                return error.InvalidArgument;
-            };
-        } else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a numeric argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            const requested = std.fmt.parseInt(u32, argv[i], 10) catch {
-                std.debug.print("error: invalid jobs value '{s}'\n", .{argv[i]});
-                return error.InvalidArgument;
-            };
-            const clamped = jobs_limit.clampJobs(requested);
-            if (clamped != requested) {
-                std.debug.print(
-                    "warning: jobs value {d} is outside 1..{d}; using {d}\n",
-                    .{ requested, jobs_limit.jobsCap(), clamped },
-                );
-            }
-            jobs = clamped;
-        } else if (std.mem.eql(u8, arg, "--exclude")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a pattern argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            addPatterns(&exclude_buf, &exclude_count, argv[i]);
-        } else if (std.mem.eql(u8, arg, "--only")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a pattern argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            addPatterns(&only_buf, &only_count, argv[i]);
-        } else if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--min")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a size argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            min_size_str = argv[i];
-        } else if (std.mem.eql(u8, arg, "-M") or std.mem.eql(u8, arg, "--max")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a size argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            max_size_str = argv[i];
-        } else if (std.mem.eql(u8, arg, "--preset")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a preset name (dev, media, logs)\n", .{arg});
-                return error.InvalidArgument;
-            }
-            const p_name = argv[i];
-            if (std.mem.eql(u8, p_name, "dev")) {
-                preset = .dev;
-            } else if (std.mem.eql(u8, p_name, "media")) {
-                preset = .media;
-            } else if (std.mem.eql(u8, p_name, "logs")) {
-                preset = .logs;
-            } else {
-                std.debug.print("error: unknown preset '{s}' (available: dev, media, logs)\n", .{p_name});
-                return error.InvalidArgument;
-            }
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            json = true;
-        } else if (std.mem.eql(u8, arg, "--csv")) {
-            csv = true;
-        } else if (std.mem.eql(u8, arg, "--save")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a file path argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            save_path = argv[i];
-        } else if (std.mem.eql(u8, arg, "--apparent")) {
-            apparent = true;
-        } else if (std.mem.eql(u8, arg, "--older")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a day argument (e.g. 30d)\n", .{arg});
-                return error.InvalidArgument;
-            }
-            older_str = argv[i];
-        } else if (std.mem.eql(u8, arg, "--assert-max")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a size argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            assert_max_str = argv[i];
-        } else if (std.mem.eql(u8, arg, "--compare")) {
-            i += 1;
-            if (i >= argv.len) {
-                std.debug.print("error: {s} requires a file path argument\n", .{arg});
-                return error.InvalidArgument;
-            }
-            compare_path = argv[i];
-        } else if (std.mem.eql(u8, arg, "-1") or std.mem.eql(u8, arg, "--one-level")) {
-            one_level = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--interactive")) {
-            interactive = true;
-        } else if (std.mem.eql(u8, arg, "--flat")) {
-            flat = true;
-        } else if (std.mem.eql(u8, arg, "-L") or std.mem.eql(u8, arg, "--follow-links")) {
-            follow_links = true;
-        } else if (std.mem.eql(u8, arg, "-x") or std.mem.eql(u8, arg, "--cross-mount")) {
-            cross_mount = true;
-        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            help = true;
-        } else if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
-            version = true;
-        } else if (std.mem.startsWith(u8, arg, "-")) {
-            std.debug.print("error: unknown option '{s}'\n", .{arg});
+fn optionValue(argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8, requirement: []const u8) ![]const u8 {
+    if (inline_value) |value| return value;
+    index.* += 1;
+    if (index.* >= argv.len) {
+        std.debug.print("error: {s} requires a {s}\n", .{ option, requirement });
+        return error.InvalidArgument;
+    }
+    return argv[index.*];
+}
+
+fn rejectInlineValue(option: []const u8, inline_value: ?[]const u8) !void {
+    if (inline_value != null) {
+        std.debug.print("error: option '{s}' does not take a value\n", .{option});
+        return error.InvalidArgument;
+    }
+}
+
+fn rejectDuplicate(option: []const u8) !void {
+    std.debug.print("error: option '{s}' specified more than once\n", .{option});
+    return error.InvalidArgument;
+}
+
+const Parser = struct {
+    path: []const u8 = default_path,
+    path_set: bool = false,
+    depth: u32 = default_depth,
+    depth_set: bool = false,
+    top: u32 = default_top,
+    top_set: bool = false,
+    jobs: ?u32 = null,
+    help: bool = false,
+    version: bool = false,
+    flat: bool = false,
+    follow_links: bool = false,
+    cross_mount: bool = false,
+    min_size_str: ?[]const u8 = null,
+    max_size_str: ?[]const u8 = null,
+    preset: ?Preset = null,
+    json: bool = false,
+    csv: bool = false,
+    save_path: ?[]const u8 = null,
+    apparent: bool = false,
+    older_str: ?[]const u8 = null,
+    assert_max_str: ?[]const u8 = null,
+    compare_path: ?[]const u8 = null,
+    one_level: bool = false,
+    interactive: bool = false,
+    exclude_buf: [MAX_PATTERNS][]const u8 = undefined,
+    exclude_count: u8 = 0,
+    only_buf: [MAX_PATTERNS][]const u8 = undefined,
+    only_count: u8 = 0,
+
+    fn takePath(self: *Parser, arg: []const u8) !void {
+        if (self.path_set) {
+            std.debug.print("error: too many path arguments\n", .{});
             return error.InvalidArgument;
+        }
+        self.path = arg;
+        self.path_set = true;
+    }
+
+    fn takeDepth(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.depth_set) return rejectDuplicate("--depth");
+        self.depth_set = true;
+        const value = try optionValue(argv, index, option, inline_value, "numeric argument");
+        self.depth = std.fmt.parseInt(u32, value, 10) catch {
+            std.debug.print("error: invalid depth value '{s}'\n", .{value});
+            return error.InvalidArgument;
+        };
+    }
+
+    fn takeTop(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.top_set) return rejectDuplicate("--top");
+        self.top_set = true;
+        const value = try optionValue(argv, index, option, inline_value, "numeric argument");
+        self.top = std.fmt.parseInt(u32, value, 10) catch {
+            std.debug.print("error: invalid top value '{s}'\n", .{value});
+            return error.InvalidArgument;
+        };
+    }
+
+    fn takeJobs(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.jobs != null) return rejectDuplicate("--jobs");
+        const value = try optionValue(argv, index, option, inline_value, "numeric argument");
+        const requested = std.fmt.parseInt(u32, value, 10) catch {
+            std.debug.print("error: invalid jobs value '{s}'\n", .{value});
+            return error.InvalidArgument;
+        };
+        const clamped = jobs_limit.clampJobs(requested);
+        if (clamped != requested) {
+            std.debug.print(
+                "warning: jobs value {d} is outside 1..{d}; using {d}\n",
+                .{ requested, jobs_limit.jobsCap(), clamped },
+            );
+        }
+        self.jobs = clamped;
+    }
+
+    fn takeExclude(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        const value = try optionValue(argv, index, option, inline_value, "pattern argument");
+        try addPatterns("--exclude", &self.exclude_buf, &self.exclude_count, value);
+    }
+
+    fn takeOnly(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        const value = try optionValue(argv, index, option, inline_value, "pattern argument");
+        try addPatterns("--only", &self.only_buf, &self.only_count, value);
+    }
+
+    fn takeMin(self: *Parser, argv: []const []const u8, index: *usize, display: []const u8, inline_value: ?[]const u8) !void {
+        if (self.min_size_str != null) return rejectDuplicate("--min");
+        self.min_size_str = try optionValue(argv, index, display, inline_value, "size argument");
+    }
+
+    fn takeMax(self: *Parser, argv: []const []const u8, index: *usize, display: []const u8, inline_value: ?[]const u8) !void {
+        if (self.max_size_str != null) return rejectDuplicate("--max");
+        self.max_size_str = try optionValue(argv, index, display, inline_value, "size argument");
+    }
+
+    fn takePreset(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.preset != null) return rejectDuplicate("--preset");
+        const name = try optionValue(argv, index, option, inline_value, "preset name (dev, media, logs)");
+        if (std.mem.eql(u8, name, "dev")) {
+            self.preset = .dev;
+        } else if (std.mem.eql(u8, name, "media")) {
+            self.preset = .media;
+        } else if (std.mem.eql(u8, name, "logs")) {
+            self.preset = .logs;
         } else {
-            if (path_set) {
-                std.debug.print("error: too many path arguments\n", .{});
-                return error.InvalidArgument;
-            }
-            path = arg;
-            path_set = true;
+            std.debug.print("error: unknown preset '{s}' (available: dev, media, logs)\n", .{name});
+            return error.InvalidArgument;
         }
     }
 
-    // --help / --version は他の指定を見ずに表示する。
-    if (!help and !version) {
-        try rejectExclusiveOutputs(&.{
-            .{ .name = "--compare", .selected = compare_path != null },
-            .{ .name = "--save", .selected = save_path != null },
-            .{ .name = "--json", .selected = json },
-            .{ .name = "--csv", .selected = csv },
-            .{ .name = "--interactive", .selected = interactive },
-            .{ .name = "--flat", .selected = flat },
-        });
-        if (min_size_str) |s| try requireSize(s);
-        if (max_size_str) |s| try requireSize(s);
-        if (assert_max_str) |s| try requireSize(s);
+    fn takeSave(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.save_path != null) return rejectDuplicate("--save");
+        self.save_path = try optionValue(argv, index, option, inline_value, "file path argument");
     }
 
-    return Args{
-        .path = path,
-        .depth = depth,
-        .top = top,
-        .jobs = jobs,
-        .help = help,
-        .version = version,
-        .flat = flat,
-        .follow_links = follow_links,
-        .cross_mount = cross_mount,
-        .min_size_str = min_size_str,
-        .max_size_str = max_size_str,
-        .preset = preset,
-        .json = json,
-        .csv = csv,
-        .save_path = save_path,
-        .apparent = apparent,
-        .older_str = older_str,
-        .assert_max_str = assert_max_str,
-        .compare_path = compare_path,
-        .one_level = one_level,
-        .interactive = interactive,
-        .exclude_buf = exclude_buf,
-        .exclude_count = exclude_count,
-        .only_buf = only_buf,
-        .only_count = only_count,
-    };
+    fn takeOlder(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.older_str != null) return rejectDuplicate("--older");
+        self.older_str = try optionValue(argv, index, option, inline_value, "day argument (e.g. 30d)");
+    }
+
+    fn takeAssertMax(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.assert_max_str != null) return rejectDuplicate("--assert-max");
+        self.assert_max_str = try optionValue(argv, index, option, inline_value, "size argument");
+    }
+
+    fn takeCompare(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
+        if (self.compare_path != null) return rejectDuplicate("--compare");
+        self.compare_path = try optionValue(argv, index, option, inline_value, "file path argument");
+    }
+
+    fn takeFlag(option: []const u8, inline_value: ?[]const u8, slot: *bool) !void {
+        try rejectInlineValue(option, inline_value);
+        slot.* = true;
+    }
+
+    /// `-Lx` のような結合と、`-d2` のように値を密着させた短縮オプション。
+    /// 値を取るオプションは、残りを値として消費する。
+    fn parseShorts(self: *Parser, argv: []const []const u8, index: *usize, arg: []const u8) !void {
+        var k: usize = 1;
+        while (k < arg.len) : (k += 1) {
+            const c = arg[k];
+            switch (c) {
+                'd', 't', 'j', 'm', 'M' => {
+                    const attached = arg[k + 1 ..];
+                    const inline_value: ?[]const u8 = if (attached.len > 0) attached else null;
+                    var shown: [2]u8 = .{ '-', c };
+                    const option = shown[0..];
+                    switch (c) {
+                        'd' => try self.takeDepth(argv, index, option, inline_value),
+                        't' => try self.takeTop(argv, index, option, inline_value),
+                        'j' => try self.takeJobs(argv, index, option, inline_value),
+                        'm' => try self.takeMin(argv, index, option, inline_value),
+                        'M' => try self.takeMax(argv, index, option, inline_value),
+                        else => unreachable,
+                    }
+                    return;
+                },
+                '1' => {
+                    self.one_level = true;
+                },
+                'i' => {
+                    self.interactive = true;
+                },
+                'h' => {
+                    self.help = true;
+                },
+                'V' => {
+                    self.version = true;
+                },
+                'L' => {
+                    self.follow_links = true;
+                },
+                'x' => {
+                    self.cross_mount = true;
+                },
+                else => {
+                    var shown: [2]u8 = .{ '-', c };
+                    std.debug.print("error: unknown option '{s}'\n", .{shown[0..]});
+                    return error.InvalidArgument;
+                },
+            }
+        }
+    }
+
+    fn parseLong(self: *Parser, argv: []const []const u8, index: *usize, arg: []const u8) !void {
+        const parts = splitLongOption(arg);
+        const name = parts.name;
+        const inline_value = parts.value;
+
+        if (std.mem.eql(u8, name, "--depth")) {
+            try self.takeDepth(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--top")) {
+            try self.takeTop(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--jobs")) {
+            try self.takeJobs(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--exclude")) {
+            try self.takeExclude(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--only")) {
+            try self.takeOnly(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--min")) {
+            try self.takeMin(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--max")) {
+            try self.takeMax(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--preset")) {
+            try self.takePreset(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--json")) {
+            try takeFlag(name, inline_value, &self.json);
+        } else if (std.mem.eql(u8, name, "--csv")) {
+            try takeFlag(name, inline_value, &self.csv);
+        } else if (std.mem.eql(u8, name, "--save")) {
+            try self.takeSave(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--apparent")) {
+            try takeFlag(name, inline_value, &self.apparent);
+        } else if (std.mem.eql(u8, name, "--older")) {
+            try self.takeOlder(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--assert-max")) {
+            try self.takeAssertMax(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--compare")) {
+            try self.takeCompare(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--one-level")) {
+            try takeFlag(name, inline_value, &self.one_level);
+        } else if (std.mem.eql(u8, name, "--interactive")) {
+            try takeFlag(name, inline_value, &self.interactive);
+        } else if (std.mem.eql(u8, name, "--flat")) {
+            try takeFlag(name, inline_value, &self.flat);
+        } else if (std.mem.eql(u8, name, "--follow-links")) {
+            try takeFlag(name, inline_value, &self.follow_links);
+        } else if (std.mem.eql(u8, name, "--cross-mount")) {
+            try takeFlag(name, inline_value, &self.cross_mount);
+        } else if (std.mem.eql(u8, name, "--help")) {
+            try takeFlag(name, inline_value, &self.help);
+        } else if (std.mem.eql(u8, name, "--version")) {
+            try takeFlag(name, inline_value, &self.version);
+        } else {
+            std.debug.print("error: unknown option '{s}'\n", .{name});
+            return error.InvalidArgument;
+        }
+    }
+
+    fn toArgs(self: Parser) !Args {
+        // --help / --version は他の指定を見ずに表示する。
+        if (!self.help and !self.version) {
+            try rejectExclusiveOutputs(&.{
+                .{ .name = "--compare", .selected = self.compare_path != null },
+                .{ .name = "--save", .selected = self.save_path != null },
+                .{ .name = "--json", .selected = self.json },
+                .{ .name = "--csv", .selected = self.csv },
+                .{ .name = "--interactive", .selected = self.interactive },
+                .{ .name = "--flat", .selected = self.flat },
+            });
+            if (self.min_size_str) |s| try requireSize(s);
+            if (self.max_size_str) |s| try requireSize(s);
+            if (self.assert_max_str) |s| try requireSize(s);
+        }
+
+        return Args{
+            .path = self.path,
+            .depth = self.depth,
+            .top = self.top,
+            .jobs = self.jobs,
+            .help = self.help,
+            .version = self.version,
+            .flat = self.flat,
+            .follow_links = self.follow_links,
+            .cross_mount = self.cross_mount,
+            .min_size_str = self.min_size_str,
+            .max_size_str = self.max_size_str,
+            .preset = self.preset,
+            .json = self.json,
+            .csv = self.csv,
+            .save_path = self.save_path,
+            .apparent = self.apparent,
+            .older_str = self.older_str,
+            .assert_max_str = self.assert_max_str,
+            .compare_path = self.compare_path,
+            .one_level = self.one_level,
+            .interactive = self.interactive,
+            .exclude_buf = self.exclude_buf,
+            .exclude_count = self.exclude_count,
+            .only_buf = self.only_buf,
+            .only_count = self.only_count,
+        };
+    }
+};
+
+/// `--name=value`、短縮オプションの結合（`-Lx`）、値の密着（`-d2`）、
+/// `--` 以降をパスとして扱う。
+fn parseCore(argv: []const []const u8) !Args {
+    var parser = Parser{};
+    var end_opts = false;
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (end_opts) {
+            try parser.takePath(arg);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            end_opts = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-")) {
+            std.debug.print("error: unknown option '-'\n", .{});
+            return error.InvalidArgument;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            try parser.parseLong(argv, &i, arg);
+            continue;
+        }
+        if (arg[0] == '-') {
+            try parser.parseShorts(argv, &i, arg);
+            continue;
+        }
+        try parser.takePath(arg);
+    }
+    return parser.toArgs();
 }
 
 pub fn parse(allocator: std.mem.Allocator) !Args {
@@ -743,4 +887,141 @@ test "compare file is opened before the scan" {
     created.close();
     defer std.fs.cwd().deleteFile(relative_name) catch {};
     try ensureCompareFile(relative_name);
+}
+
+fn commaPatterns(buf: []u8, count: usize) []const u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (n < count) : (n += 1) {
+        if (n != 0) {
+            buf[i] = ',';
+            i += 1;
+        }
+        buf[i] = 'a';
+        i += 1;
+    }
+    return buf[0..i];
+}
+
+// Issue #101: `--opt=value`、短縮オプションの結合、`--` を解釈する。
+test "common argument notation" {
+    const parsed = try parseSlice(&.{ "--depth=2", "-Lx", "--", "-dir" });
+    try std.testing.expectEqual(@as(u32, 2), parsed.depth);
+    try std.testing.expect(parsed.follow_links);
+    try std.testing.expect(parsed.cross_mount);
+    try std.testing.expectEqualStrings("-dir", parsed.path);
+}
+
+test "attached short values" {
+    const parsed = try parseSlice(&.{ "-d3", "-t4", "-j2", "-m1KB", "-M2KB" });
+    try std.testing.expectEqual(@as(u32, 3), parsed.depth);
+    try std.testing.expectEqual(@as(u32, 4), parsed.top);
+    try std.testing.expectEqual(@as(u32, 2), parsed.jobs.?);
+    try std.testing.expectEqualStrings("1KB", parsed.min_size_str.?);
+    try std.testing.expectEqualStrings("2KB", parsed.max_size_str.?);
+}
+
+test "combined flags with a trailing attached value" {
+    const parsed = try parseSlice(&.{"-xLd1"});
+    try std.testing.expect(parsed.cross_mount);
+    try std.testing.expect(parsed.follow_links);
+    try std.testing.expectEqual(@as(u32, 1), parsed.depth);
+}
+
+test "tokens after -- are paths" {
+    const parsed = try parseSlice(&.{ "--", "--depth=2" });
+    try std.testing.expectEqualStrings("--depth=2", parsed.path);
+    try std.testing.expectEqual(@as(u32, default_depth), parsed.depth);
+
+    const dash = try parseSlice(&.{ "--", "-" });
+    try std.testing.expectEqualStrings("-", dash.path);
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--", "-dir", "extra" }));
+}
+
+test "a lone dash is an unknown option" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"-"}));
+}
+
+test "unknown short option in a cluster" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"-Lz"}));
+}
+
+test "flags reject an equals value" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--flat=yes"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--json=true"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--follow-links=1"}));
+}
+
+test "empty equals value is rejected" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--depth="}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--jobs="}));
+}
+
+test "equals form for strings, presets, and clamped jobs" {
+    const parsed = try parseSlice(&.{ "--exclude=node_modules,.git", "--only=*.jpg,*.png", "--preset=media", "--older=30d", "--assert-max=1KB", "--save=out.json" });
+    try std.testing.expectEqual(@as(u8, 2), parsed.exclude_count);
+    try std.testing.expectEqualStrings("node_modules", parsed.excludePatterns()[0]);
+    try std.testing.expectEqualStrings(".git", parsed.excludePatterns()[1]);
+    try std.testing.expectEqual(@as(u8, 2), parsed.only_count);
+    try std.testing.expectEqualStrings("*.jpg", parsed.onlyPatterns()[0]);
+    try std.testing.expectEqualStrings("*.png", parsed.onlyPatterns()[1]);
+    try std.testing.expectEqual(Preset.media, parsed.preset.?);
+    try std.testing.expectEqualStrings("30d", parsed.older_str.?);
+    try std.testing.expectEqualStrings("1KB", parsed.assert_max_str.?);
+    try std.testing.expectEqualStrings("out.json", parsed.save_path.?);
+
+    const jobs = try parseSlice(&.{"--jobs=200000"});
+    try std.testing.expectEqual(jobs_limit.clampJobs(200000), jobs.jobs.?);
+}
+
+test "equals form still rejects conflicting outputs" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--save=a.json", "--json" }));
+}
+
+test "repeating a value option is an error" {
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--depth", "1", "--depth=2" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "-t", "1", "--top", "2" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--jobs=1", "-j", "2" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--min=1KB", "-m", "2KB" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--preset", "dev", "--preset=logs" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--save", "a.json", "--save=b.json" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--compare=a.json", "--compare", "b.json" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--older=1d", "--older", "2d" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--assert-max=1KB", "--assert-max", "2KB" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--max=1KB", "-M", "2KB" }));
+}
+
+test "pattern count at the limit is accepted" {
+    var buf: [80]u8 = undefined;
+    const exact = commaPatterns(&buf, MAX_PATTERNS);
+    const excluded = try parseSlice(&.{ "--exclude", exact });
+    try std.testing.expectEqual(@as(u8, @intCast(MAX_PATTERNS)), excluded.exclude_count);
+
+    var argv: [MAX_PATTERNS * 2][]const u8 = undefined;
+    for (0..MAX_PATTERNS) |n| {
+        argv[n * 2] = "--only";
+        argv[n * 2 + 1] = "x";
+    }
+    const only = try parseSlice(&argv);
+    try std.testing.expectEqual(@as(u8, @intCast(MAX_PATTERNS)), only.only_count);
+}
+
+test "pattern count above the limit is an error" {
+    var buf: [80]u8 = undefined;
+    const too_many = commaPatterns(&buf, MAX_PATTERNS + 1);
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--exclude", too_many }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--only", too_many }));
+
+    var eq_buf: [96]u8 = undefined;
+    const prefix = "--exclude=";
+    @memcpy(eq_buf[0..prefix.len], prefix);
+    const body = commaPatterns(eq_buf[prefix.len..], MAX_PATTERNS + 1);
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{eq_buf[0 .. prefix.len + body.len]}));
+
+    var argv: [MAX_PATTERNS * 2 + 2][]const u8 = undefined;
+    for (0..MAX_PATTERNS + 1) |n| {
+        argv[n * 2] = "--exclude";
+        argv[n * 2 + 1] = "x";
+    }
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&argv));
 }
