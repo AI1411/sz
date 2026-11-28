@@ -225,10 +225,10 @@ pub fn main() !void {
             std.debug.print("{s}", .{warnings.items});
         }
 
-        var out: std.ArrayList(u8) = .{};
-        defer out.deinit(allocator);
-        try compare_render.render(out.writer(allocator), allocator, &filtered_root, &snap);
-        try std.fs.File.stdout().writeAll(out.items);
+        var stdout_buffer: [8192]u8 = undefined;
+        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+        try compare_render.render(&stdout_writer.interface, allocator, &filtered_root, &snap);
+        try stdout_writer.interface.flush();
         exitIfScanIncomplete(result);
         return;
     }
@@ -247,25 +247,25 @@ pub fn main() !void {
 
     // --json: JSON 形式で stdout へ出力
     if (parsed.json) {
-        var out: std.ArrayList(u8) = .{};
-        defer out.deinit(allocator);
-        try json_export.render(out.writer(allocator), allocator, &filtered_root, .{
+        var stdout_buffer: [8192]u8 = undefined;
+        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+        try json_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
             .root_path = parsed.path,
             .scan_time_ms = elapsed_ms,
         });
-        try std.fs.File.stdout().writeAll(out.items);
+        try stdout_writer.interface.flush();
         exitIfScanIncomplete(result);
         return;
     }
 
     // --csv: CSV 形式で stdout へ出力
     if (parsed.csv) {
-        var out: std.ArrayList(u8) = .{};
-        defer out.deinit(allocator);
-        try csv_export.render(out.writer(allocator), allocator, &filtered_root, .{
+        var stdout_buffer: [8192]u8 = undefined;
+        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+        try csv_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
             .root_path = parsed.path,
         });
-        try std.fs.File.stdout().writeAll(out.items);
+        try stdout_writer.interface.flush();
         exitIfScanIncomplete(result);
         return;
     }
@@ -277,23 +277,21 @@ pub fn main() !void {
         return;
     }
 
-    var out: std.ArrayList(u8) = .{};
-    defer out.deinit(allocator);
-
+    var stdout_buffer: [8192]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
     if (parsed.flat) {
-        try flat.render(out.writer(allocator), allocator, &filtered_root, .{
+        try flat.render(&stdout_writer.interface, allocator, &filtered_root, .{
             .top = parsed.top,
         }, elapsed_ms);
     } else {
-        try tree.render(out.writer(allocator), &filtered_root, .{
+        try tree.render(&stdout_writer.interface, &filtered_root, .{
             .depth = parsed.depth,
             .top = parsed.top,
             .color = true,
             .bar_width = 20,
         }, elapsed_ms);
     }
-
-    try std.fs.File.stdout().writeAll(out.items);
+    try stdout_writer.interface.flush();
     exitIfScanIncomplete(result);
 }
 
@@ -362,12 +360,27 @@ fn directContribution(entry: *const types.DirEntry) DirectContribution {
     };
 }
 
+fn displayFiltersOff(
+    exclude_patterns: []const []const u8,
+    only_patterns: []const []const u8,
+    min_size: ?u64,
+    max_size: ?u64,
+    older_days: ?u32,
+) bool {
+    return exclude_patterns.len == 0 and
+        only_patterns.len == 0 and
+        min_size == null and
+        max_size == null and
+        older_days == null;
+}
+
 /// DirEntry ツリーを再帰的にフィルタリングして新しいツリーを返す。
 /// 除外したエントリは合計サイズ・ファイル数・ディレクトリ数に含めない。
 /// --exclude に一致するディレクトリはスキャン時に辿らない。ここでの除外は、
 /// スキャン前の木と、開いたあとで残ったエントリ向けの再集計。
 /// --exclude / --min / --max / --older では、残したディレクトリ直下のファイルは残す。
 /// --only のファイルはスキャン時に絞り込んである。--assert-max と割合バーはこの再集計値を使う。
+/// 表示フィルタが無いときは木を複製しない。
 fn filterTree(
     allocator: std.mem.Allocator,
     entry: *const types.DirEntry,
@@ -378,6 +391,10 @@ fn filterTree(
     older_days: ?u32,
     now_sec: i64,
 ) !types.DirEntry {
+    if (displayFiltersOff(exclude_patterns, only_patterns, min_size, max_size, older_days)) {
+        return entry.*;
+    }
+
     var filtered: std.ArrayList(types.DirEntry) = .{};
     var order_changed = false;
     for (entry.children) |*child| {
@@ -648,6 +665,18 @@ test "filterTree: no filters keep aggregates and child order" {
     try std.testing.expectEqual(@as(usize, 2), filtered.children.len);
     try std.testing.expectEqualStrings("a", filtered.children[0].nameSlice());
     try std.testing.expectEqualStrings("b", filtered.children[1].nameSlice());
+    try std.testing.expectEqual(root.children.ptr, filtered.children.ptr);
+}
+
+test "filterTree: no filters does not allocate a copy" {
+    const child = fixtureEntry("a", 10, 1, 0, &.{});
+    var root_children = [_]types.DirEntry{child};
+    var root = fixtureEntry("root", 10, 1, 1, &root_children);
+
+    const filtered = try filterTree(std.testing.allocator, &root, &.{}, &.{}, null, null, null, 0);
+    try std.testing.expectEqual(root.children.ptr, filtered.children.ptr);
+    try std.testing.expectEqual(root.total_size, filtered.total_size);
+    try std.testing.expectEqual(root.file_count, filtered.file_count);
 }
 
 fn writeTemp(dir: std.fs.Dir, name: []const u8, body: []const u8) !void {

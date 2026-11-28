@@ -116,6 +116,10 @@ fn writeJsonString(writer: anytype, allocator: std.mem.Allocator, value: []const
 }
 
 fn writeEncodedJsonString(writer: anytype, value: []const u8) !void {
+    if (comptime @TypeOf(writer) == *std.Io.Writer) {
+        std.json.Stringify.encodeJsonString(value, .{}, writer) catch |err| return err;
+        return;
+    }
     var scratch: [128]u8 = undefined;
     var adapter = writer.adaptToNewApi(&scratch);
     std.json.Stringify.encodeJsonString(value, .{}, &adapter.new_interface) catch |err| {

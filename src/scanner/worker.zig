@@ -1,7 +1,8 @@
 /// worker.zig - 並列スキャン用ワーカースレッド (Issue #17)
 ///
 /// WorkerContext を共有しながら複数スレッドが同時にディレクトリをスキャンする。
-/// ファイルサイズは atomic 操作で集計し、サブディレクトリはキューに追加する。
+/// 1 つの ScanNode を処理するワーカーは 1 つだけなので、集計に atomic も mutex も使わない。
+/// 直下のファイルサイズはそのワーカーが足し、サブディレクトリはキューに追加する。
 const std = @import("std");
 const posix = std.posix;
 const queue_mod = @import("queue.zig");
@@ -9,21 +10,19 @@ const pattern_filter = @import("pattern");
 const term_safe = @import("term_safe");
 
 /// 並列スキャン中に各ディレクトリの結果を蓄積するノード。
-/// 複数ワーカーからアトミックに更新される。
+/// キューからこのノードを取り出したワーカーだけがフィールドを書く。
+/// 子の追加も、親を処理しているそのワーカーだけが行う。
+/// ワーカーを join したあとで DirEntry へ変換する。
 pub const ScanNode = struct {
     name: []const u8,
+    /// 警告と、子ディレクトリのパス連結に使う。
+    /// DirEntry には名前だけを写す。文字列はスキャン用アリーナが持ち、scan が返る前に捨てる。
     path: []const u8,
-    /// ファイル合計サイズ (atomic: 複数スレッドから加算)
-    total_size: std.atomic.Value(u64) = .{ .raw = 0 },
-    /// ファイル数 (atomic)
-    file_count: std.atomic.Value(u32) = .{ .raw = 0 },
-    /// ディレクトリ数 (atomic)
-    dir_count: std.atomic.Value(u32) = .{ .raw = 0 },
-    /// 子ノードの一覧 (mutex で保護)
+    /// 直下のファイル合計サイズ。子ディレクトリの分は変換時に足す。
+    total_size: u64 = 0,
+    file_count: u32 = 0,
+    dir_count: u32 = 0,
     children: std.ArrayList(*ScanNode) = .{},
-    children_mutex: std.Thread.Mutex = .{},
-    /// 親ノードへサイズを伝播するための残り子数カウンター
-    remaining_children: std.atomic.Value(u32) = .{ .raw = 0 },
     /// 親ノードへの参照 (null = ルート)
     parent: ?*ScanNode = null,
     /// 直下ファイルの最大更新時刻 (Unix エポック秒)。0 は未取得。
@@ -34,20 +33,18 @@ pub const ScanNode = struct {
     ino: u64 = 0,
 
     pub fn addSize(self: *ScanNode, size: u64) void {
-        _ = self.total_size.fetchAdd(size, .monotonic);
+        self.total_size +%= size;
     }
 
     pub fn addFile(self: *ScanNode) void {
-        _ = self.file_count.fetchAdd(1, .monotonic);
+        self.file_count +%= 1;
     }
 
     pub fn addDir(self: *ScanNode) void {
-        _ = self.dir_count.fetchAdd(1, .monotonic);
+        self.dir_count +%= 1;
     }
 
     pub fn addChild(self: *ScanNode, allocator: std.mem.Allocator, child: *ScanNode) !void {
-        self.children_mutex.lock();
-        defer self.children_mutex.unlock();
         try self.children.append(allocator, child);
     }
 };
@@ -386,7 +383,6 @@ fn adoptChild(
         return err;
     };
     parent.addDir();
-    _ = parent.remaining_children.fetchAdd(1, .monotonic);
     if (child_dir) |opened| {
         try batch.push(ctx.queue, .{ .path = child_path, .context = child_node, .dir = opened });
     }
@@ -574,11 +570,11 @@ test "worker: only_patterns skips other files and ignores extension case" {
     q.close();
     workerFn(&ctx);
 
-    try std.testing.expectEqual(@as(u64, 10), root_node.total_size.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), root_node.file_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 10), root_node.total_size);
+    try std.testing.expectEqual(@as(u32, 2), root_node.file_count);
 }
 
-test "worker: file sizes are accumulated atomically" {
+test "worker: file sizes are accumulated" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -627,8 +623,8 @@ test "worker: file sizes are accumulated atomically" {
     // ワーカーを同期実行
     workerFn(&ctx);
 
-    try std.testing.expectEqual(@as(u64, 11), root_node.total_size.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 2), root_node.file_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 11), root_node.total_size);
+    try std.testing.expectEqual(@as(u32, 2), root_node.file_count);
 }
 
 test "worker: subdirs are enqueued" {
@@ -669,7 +665,7 @@ test "worker: subdirs are enqueued" {
 
     workerFn(&ctx);
 
-    try std.testing.expectEqual(@as(u32, 2), root_node.dir_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), root_node.dir_count);
     try std.testing.expectEqual(@as(usize, 2), root_node.children.items.len);
 
     // 子ノードのメモリを解放 (dir_path_copy は defer で解放)
@@ -775,8 +771,8 @@ test "worker: file stat failure is a skip, not a zero-size success" {
 
     accountFile(&ctx, tmp.dir, &node, "missing.txt", false);
 
-    try std.testing.expectEqual(@as(u32, 0), node.file_count.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 0), node.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), node.file_count);
+    try std.testing.expectEqual(@as(u64, 0), node.total_size);
     try std.testing.expectEqual(@as(u32, 1), ctx.skip_errors.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
 }
@@ -886,8 +882,8 @@ test "worker: replaced intermediate directory is not followed" {
     try std.testing.expectEqual(@as(usize, 1), a_node.children.items.len);
     const b_node = a_node.children.items[0];
     try std.testing.expectEqualStrings("b", b_node.name);
-    try std.testing.expectEqual(@as(u64, 4), b_node.total_size.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), b_node.file_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 4), b_node.total_size);
+    try std.testing.expectEqual(@as(u32, 1), b_node.file_count);
 
     var saved = try tmp.dir.openDir("tree/a.saved/b", .{});
     defer saved.close();
@@ -963,11 +959,11 @@ test "worker: exclude_patterns does not enqueue matching directories" {
     // 中の権限エラーは、ディレクトリを開いていれば 1 になる。
     try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), ctx.skip_errors.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), root_node.dir_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), root_node.dir_count);
     try std.testing.expectEqual(@as(usize, 1), root_node.children.items.len);
     const sub = root_node.children.items[0];
     try std.testing.expectEqualStrings("sub", sub.name);
-    try std.testing.expectEqual(@as(u64, 5), sub.total_size.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), sub.file_count.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 0), root_node.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 5), sub.total_size);
+    try std.testing.expectEqual(@as(u32, 1), sub.file_count);
+    try std.testing.expectEqual(@as(u64, 0), root_node.total_size);
 }
