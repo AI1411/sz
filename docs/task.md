@@ -35,7 +35,7 @@
 
 | # | タスク | ファイル | 状態 |
 |---|--------|---------|------|
-| 2.1 | ロックフリーワークキュー (MPMC) | `src/scanner/queue.zig` | [ ] |
+| 2.1 | Mutex と先頭インデックスの MPMC ワークキュー（dequeue は O(1)） | `src/scanner/queue.zig` | [ ] |
 | 2.2 | ワーカースレッド実装 | `src/scanner/worker.zig` | [ ] |
 | 2.3 | 並列スキャンエンジン (スレッドプール) | `src/scanner/parallel.zig` | [ ] |
 | 2.4 | アトミックなサイズ集計 | `src/scanner/parallel.zig` | [ ] |
