@@ -14,12 +14,17 @@ pub fn build(b: *std.Build) void {
     const term_safe_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/term_safe.zig"),
     });
+    const ansi_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/ansi.zig"),
+    });
+    ansi_mod.addImport("term_safe", term_safe_mod);
     const error_text_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/error_text.zig"),
     });
     const bar_mod = b.createModule(.{
         .root_source_file = b.path("src/render/bar.zig"),
     });
+    bar_mod.addImport("ansi", ansi_mod);
     // export/json.zig: JSON出力モジュール
     const json_export_mod = b.createModule(.{
         .root_source_file = b.path("src/export/json.zig"),
@@ -63,6 +68,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("csv_export", csv_export_mod);
     exe_mod.addImport("pattern", pattern_mod);
     exe_mod.addImport("term_safe", term_safe_mod);
+    exe_mod.addImport("ansi", ansi_mod);
     exe_mod.addImport("error_text", error_text_mod);
     exe_mod.addImport("jobs", jobs_mod);
 
@@ -98,6 +104,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("csv_export", csv_export_mod);
     test_mod.addImport("pattern", pattern_mod);
     test_mod.addImport("term_safe", term_safe_mod);
+    test_mod.addImport("ansi", ansi_mod);
     test_mod.addImport("error_text", error_text_mod);
     test_mod.addImport("jobs", jobs_mod);
 
@@ -114,6 +121,7 @@ pub fn build(b: *std.Build) void {
     });
     args_test_mod.addImport("jobs", jobs_mod);
     args_test_mod.addImport("size_fmt", size_fmt_mod);
+    args_test_mod.addImport("ansi", ansi_mod);
     const args_tests = b.addTest(.{ .root_module = args_test_mod });
     const run_args_tests = b.addRunArtifact(args_tests);
 
@@ -165,6 +173,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    ansi_test_mod.addImport("term_safe", term_safe_mod);
     const ansi_tests = b.addTest(.{ .root_module = ansi_test_mod });
     const run_ansi_tests = b.addRunArtifact(ansi_tests);
 
@@ -183,6 +192,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    bar_test_mod.addImport("ansi", ansi_mod);
     const bar_tests = b.addTest(.{ .root_module = bar_test_mod });
     const run_bar_tests = b.addRunArtifact(bar_tests);
 
@@ -196,6 +206,7 @@ pub fn build(b: *std.Build) void {
     tree_test_mod.addImport("size_fmt", size_fmt_mod);
     tree_test_mod.addImport("bar", bar_mod);
     tree_test_mod.addImport("term_safe", term_safe_mod);
+    tree_test_mod.addImport("ansi", ansi_mod);
     const tree_tests = b.addTest(.{ .root_module = tree_test_mod });
     const run_tree_tests = b.addRunArtifact(tree_tests);
 
@@ -208,6 +219,7 @@ pub fn build(b: *std.Build) void {
     flat_test_mod.addImport("types", types_mod);
     flat_test_mod.addImport("size_fmt", size_fmt_mod);
     flat_test_mod.addImport("term_safe", term_safe_mod);
+    flat_test_mod.addImport("ansi", ansi_mod);
     const flat_tests = b.addTest(.{ .root_module = flat_test_mod });
     const run_flat_tests = b.addRunArtifact(flat_tests);
 
@@ -271,6 +283,18 @@ pub fn build(b: *std.Build) void {
     option_conflict_test_mod.addOptions("build_options", option_conflict_options);
     const option_conflict_tests = b.addTest(.{ .root_module = option_conflict_test_mod });
     const run_option_conflict_tests = b.addRunArtifact(option_conflict_tests);
+
+    // パイプ・NO_COLOR・--color の色出力回帰テスト。
+    const color_output_options = b.addOptions();
+    color_output_options.addOptionPath("sz_exe", exe.getEmittedBin());
+    const color_output_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/color_output_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    color_output_test_mod.addOptions("build_options", color_output_options);
+    const color_output_tests = b.addTest(.{ .root_module = color_output_test_mod });
+    const run_color_output_tests = b.addRunArtifact(color_output_tests);
 
     // filter/pattern.zig テスト
     const filter_pattern_test_mod = b.createModule(.{
@@ -395,6 +419,7 @@ pub fn build(b: *std.Build) void {
     });
     args_bench_mod.addImport("jobs", jobs_mod);
     args_bench_mod.addImport("size_fmt", size_fmt_mod);
+    args_bench_mod.addImport("ansi", ansi_mod);
     bench_test_mod.addImport("args", args_bench_mod);
     const bench_tests = b.addTest(.{ .root_module = bench_test_mod });
     const run_bench_tests = b.addRunArtifact(bench_tests);
@@ -474,6 +499,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_interactive_tty_tests.step);
     test_step.dependOn(&run_access_error_tests.step);
     test_step.dependOn(&run_option_conflict_tests.step);
+    test_step.dependOn(&run_color_output_tests.step);
 
     // ─── ベンチマーク ─────────────────────────────────────────────────────────
     const bench_step = b.step("bench", "Run benchmark tests");

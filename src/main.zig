@@ -16,6 +16,7 @@ const csv_export = @import("csv_export");
 const snapshot = @import("snapshot");
 const term_safe = @import("term_safe");
 const error_text = @import("error_text");
+const ansi = @import("ansi");
 
 /// TUI が raw モードのまま落ちると端末が壊れる。先に戻してから通常の panic 表示へ進む。
 pub const panic = std.debug.FullPanic(panicRestoreTerminal);
@@ -57,6 +58,7 @@ const help_text =
     \\      --compare <PATH>   Compare with saved JSON snapshot
     \\  -1, --one-level        Show only one level deep (equiv. to --depth 1)
     \\  -i, --interactive      Launch interactive TUI mode
+    \\      --color <WHEN>     Color output: auto, always, or never (default: auto)
     \\  -h, --help             Show this help message
     \\  -V, --version          Show version
     \\      --                 End options; the next argument is PATH
@@ -69,6 +71,9 @@ const help_text =
     \\
     \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
     \\  --assert-max may be combined with one of those outputs.
+    \\  --color=auto colors directory names, sizes, and bars when stdout is a
+    \\  terminal and NO_COLOR is unset or empty. --color=always forces color.
+    \\  --color=never turns it off. Piped output stays plain unless always is set.
     \\
     \\FILTERS:
     \\  Entries removed by --exclude, --only, --min, --max, --older, or --preset
@@ -342,15 +347,17 @@ fn run() !void {
 
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+    const use_color = ansi.colorEnabled(parsed.color);
     if (parsed.flat) {
         try flat.render(&stdout_writer.interface, allocator, &filtered_root, .{
             .top = parsed.top,
+            .color = use_color,
         }, elapsed_ms);
     } else {
         try tree.render(&stdout_writer.interface, &filtered_root, .{
             .depth = parsed.depth,
             .top = parsed.top,
-            .color = true,
+            .color = use_color,
             .bar_width = 20,
         }, elapsed_ms);
     }

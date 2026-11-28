@@ -7,10 +7,13 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const term_safe = @import("term_safe");
+const ansi = @import("ansi");
 
 pub const FlatOptions = struct {
     /// 表示する最大エントリ数（デフォルト: 10）
     top: u32 = 10,
+    /// ディレクトリのパスとサイズに色を付ける
+    color: bool = false,
 };
 
 /// ヒープに残したディレクトリ。名前のバイト列は DirEntry が所有する。
@@ -106,12 +109,15 @@ fn collect(
     }
 }
 
-fn writePath(writer: anytype, parts: []const []const u8) !void {
+fn writePath(writer: anytype, parts: []const []const u8, use_color: bool) !void {
+    if (use_color) try writer.writeAll(ansi.dir);
     try writer.writeByte('.');
     for (parts) |part| {
         try writer.writeByte('/');
         try term_safe.write(writer, part);
     }
+    try writer.writeByte('/');
+    if (use_color) try writer.writeAll(ansi.reset);
 }
 
 /// DirEntry ツリーをフラット表示する。
@@ -142,9 +148,11 @@ pub fn render(
     for (heap.items) |entry| {
         var size_buf: [16]u8 = undefined;
         const size_str = size_fmt.fmt(&size_buf, entry.size);
-        try writer.print("  {s:>7}  ", .{size_str});
-        try writePath(writer, entry.parts);
-        try writer.writeAll("/\n");
+        try writer.writeAll("  ");
+        try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+        try writer.writeAll("  ");
+        try writePath(writer, entry.parts, opts.color);
+        try writer.writeByte('\n');
     }
 
     try writer.print("\n  Showing top {d} of {d} dirs (--top N to change)\n", .{
@@ -237,6 +245,37 @@ test "flat render: nested directories appear with path" {
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "./outer/inner/"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "Showing top 2 of 2"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "5ms"));
+}
+
+test "flat render: color paints directory paths and sizes" {
+    var children = [_]types.DirEntry{
+        makeEntry("child", 512, &.{}),
+    };
+    const root = makeEntry(".", 512, &children);
+
+    var buf: [256]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), std.testing.allocator, &root, .{ .top = 10, .color = true }, 0);
+    const out = fbs.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.size_color ++ "512 B" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ "./child/" ++ ansi.reset) != null);
+}
+
+test "flat render: color keeps control characters in names visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(".", 10, &children);
+
+    var buf: [1024]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), std.testing.allocator, &root, .{ .top = 10, .color = true }, 0);
+    const out = fbs.getWritten();
+    const safe = "./esc?[31mRED?[2Jx/";
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ safe ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2J") == null);
 }
 
 test "flat render: control characters in directory names are visible" {

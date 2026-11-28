@@ -2,7 +2,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const bar = @import("bar");
-const term_safe = @import("term_safe");
+const ansi = @import("ansi");
 
 pub const RenderOptions = struct {
     /// 表示する最大深さ（デフォルト: 3）
@@ -35,8 +35,10 @@ pub fn render(
     // ルートエントリを表示（コネクタなし）
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, root.total_size);
-    try writer.print("  {s:>7}  ", .{size_str});
-    try term_safe.write(writer, root.nameSlice());
+    try writer.writeAll("  ");
+    try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+    try writer.writeAll("  ");
+    try ansi.writeDir(writer, root.nameSlice(), opts.color);
     try writer.writeByte('\n');
 
     // 子エントリを再帰的に表示
@@ -68,14 +70,14 @@ fn renderEntry(
     else
         0.0;
 
-    try writer.print("  {s}{s}{s:>7}  ", .{
-        prefix,
-        connector,
-        size_str,
-    });
-    try term_safe.write(writer, entry.nameSlice());
     try writer.writeAll("  ");
-    try bar.draw(writer, ratio, opts.bar_width);
+    try writer.writeAll(prefix);
+    try writer.writeAll(connector);
+    try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+    try writer.writeAll("  ");
+    try ansi.writeDir(writer, entry.nameSlice(), opts.color);
+    try writer.writeAll("  ");
+    try bar.drawBar(writer, ratio, opts.bar_width, opts.color);
     try writer.writeByte('\n');
 }
 
@@ -130,13 +132,14 @@ fn renderChildren(
         var name_buf: [64]u8 = undefined;
         const name_str = std.fmt.bufPrint(&name_buf, "({d} others)", .{others_count}) catch "(others)";
 
-        try writer.print("  {s}{s}{s:>7}  {s}  ", .{
-            prefix_buf[0..prefix_len],
-            CONNECTOR_LAST,
-            size_str,
-            name_str,
-        });
-        try bar.draw(writer, ratio, opts.bar_width);
+        try writer.writeAll("  ");
+        try writer.writeAll(prefix_buf[0..prefix_len]);
+        try writer.writeAll(CONNECTOR_LAST);
+        try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+        try writer.writeAll("  ");
+        try writer.writeAll(name_str);
+        try writer.writeAll("  ");
+        try bar.drawBar(writer, ratio, opts.bar_width, opts.color);
         try writer.writeByte('\n');
     }
 }
@@ -264,6 +267,51 @@ test "render: control characters in directory names are visible" {
     try std.testing.expect(std.mem.indexOfPos(u8, out, first + safe.len, safe) != null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x7f) == null);
+}
+
+test "render: color paints directory names, sizes, and bars" {
+    var children = [_]types.DirEntry{
+        makeEntry("alpha", 512, &.{}),
+    };
+    const root = makeEntry(".", 1024, &children);
+
+    var plain_buf: [512]u8 = undefined;
+    var plain = std.io.fixedBufferStream(&plain_buf);
+    try render(plain.writer(), &root, .{ .depth = 3, .top = 10, .color = false, .bar_width = 4 }, 0);
+    try std.testing.expectEqualStrings(
+        "   1.0 KB  .\n" ++
+            "  └──   512 B  alpha  ▓▓░░  50.0%\n" ++
+            "\n  0 files, 0 dirs, 0ms\n",
+        plain.getWritten(),
+    );
+
+    var color_buf: [512]u8 = undefined;
+    var colored = std.io.fixedBufferStream(&color_buf);
+    try render(colored.writer(), &root, .{ .depth = 3, .top = 10, .color = true, .bar_width = 4 }, 0);
+    const out = colored.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.size_color ++ "1.0 KB" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ "alpha" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.bar_filled ++ "▓▓" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.bar_empty ++ "░░" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.percent_color ++ "50.0%" ++ ansi.reset) != null);
+}
+
+test "render: color keeps control characters in names visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(hostile, 10, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 3, .top = 10, .color = true, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    const safe = "esc?[31mRED?[2Jx";
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ safe ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2J") == null);
 }
 
 test "render: footer contains file/dir counts and scan time" {
