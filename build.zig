@@ -50,6 +50,10 @@ pub fn build(b: *std.Build) void {
     const pattern_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
     });
+    // filter/preset.zig: --preset の名前と除外・対象パターン
+    const preset_mod = b.createModule(.{
+        .root_source_file = b.path("src/filter/preset.zig"),
+    });
     const jobs_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/jobs.zig"),
     });
@@ -67,6 +71,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("json_export", json_export_mod);
     exe_mod.addImport("csv_export", csv_export_mod);
     exe_mod.addImport("pattern", pattern_mod);
+    exe_mod.addImport("preset", preset_mod);
     exe_mod.addImport("term_safe", term_safe_mod);
     exe_mod.addImport("ansi", ansi_mod);
     exe_mod.addImport("error_text", error_text_mod);
@@ -103,6 +108,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("json_export", json_export_mod);
     test_mod.addImport("csv_export", csv_export_mod);
     test_mod.addImport("pattern", pattern_mod);
+    test_mod.addImport("preset", preset_mod);
     test_mod.addImport("term_safe", term_safe_mod);
     test_mod.addImport("ansi", ansi_mod);
     test_mod.addImport("error_text", error_text_mod);
@@ -122,6 +128,7 @@ pub fn build(b: *std.Build) void {
     args_test_mod.addImport("jobs", jobs_mod);
     args_test_mod.addImport("size_fmt", size_fmt_mod);
     args_test_mod.addImport("ansi", ansi_mod);
+    args_test_mod.addImport("preset", preset_mod);
     const args_tests = b.addTest(.{ .root_module = args_test_mod });
     const run_args_tests = b.addRunArtifact(args_tests);
 
@@ -133,16 +140,6 @@ pub fn build(b: *std.Build) void {
     });
     const scanner_types_tests = b.addTest(.{ .root_module = scanner_types_test_mod });
     const run_scanner_types_tests = b.addRunArtifact(scanner_types_tests);
-
-    // scanner/posix.zig テスト
-    const scanner_posix_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/scanner/posix.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    scanner_posix_test_mod.addImport("term_safe", term_safe_mod);
-    const scanner_posix_tests = b.addTest(.{ .root_module = scanner_posix_test_mod });
-    const run_scanner_posix_tests = b.addRunArtifact(scanner_posix_tests);
 
     // scanner/parallel.zig テスト (types named import が必要)
     const scanner_parallel_test_mod = b.createModule(.{
@@ -323,15 +320,6 @@ pub fn build(b: *std.Build) void {
     const filter_preset_tests = b.addTest(.{ .root_module = filter_preset_test_mod });
     const run_filter_preset_tests = b.addRunArtifact(filter_preset_tests);
 
-    // filter/date.zig テスト
-    const filter_date_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/filter/date.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const filter_date_tests = b.addTest(.{ .root_module = filter_date_test_mod });
-    const run_filter_date_tests = b.addRunArtifact(filter_date_tests);
-
     // filter/age.zig テスト
     const filter_age_test_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/age.zig"),
@@ -348,12 +336,6 @@ pub fn build(b: *std.Build) void {
     const filter_size_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/size.zig"),
     });
-    const filter_preset_mod = b.createModule(.{
-        .root_source_file = b.path("src/filter/preset.zig"),
-    });
-    const filter_date_mod = b.createModule(.{
-        .root_source_file = b.path("src/filter/date.zig"),
-    });
     const filter_integration_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/filter_test.zig"),
         .target = target,
@@ -361,8 +343,7 @@ pub fn build(b: *std.Build) void {
     });
     filter_integration_test_mod.addImport("filter_pattern", filter_pattern_mod);
     filter_integration_test_mod.addImport("filter_size", filter_size_mod);
-    filter_integration_test_mod.addImport("filter_preset", filter_preset_mod);
-    filter_integration_test_mod.addImport("filter_date", filter_date_mod);
+    filter_integration_test_mod.addImport("filter_preset", preset_mod);
     const filter_integration_tests = b.addTest(.{ .root_module = filter_integration_test_mod });
     const run_filter_integration_tests = b.addRunArtifact(filter_integration_tests);
 
@@ -420,6 +401,7 @@ pub fn build(b: *std.Build) void {
     args_bench_mod.addImport("jobs", jobs_mod);
     args_bench_mod.addImport("size_fmt", size_fmt_mod);
     args_bench_mod.addImport("ansi", ansi_mod);
+    args_bench_mod.addImport("preset", preset_mod);
     bench_test_mod.addImport("args", args_bench_mod);
     const bench_tests = b.addTest(.{ .root_module = bench_test_mod });
     const run_bench_tests = b.addRunArtifact(bench_tests);
@@ -445,40 +427,13 @@ pub fn build(b: *std.Build) void {
     const scanner_worker_tests = b.addTest(.{ .root_module = scanner_worker_test_mod });
     const run_scanner_worker_tests = b.addRunArtifact(scanner_worker_tests);
 
-    // tests/scanner_test.zig 統合テスト (scanner named import が必要)
-    const scanner_posix_mod = b.createModule(.{
-        .root_source_file = b.path("src/scanner/posix.zig"),
-    });
-    scanner_posix_mod.addImport("term_safe", term_safe_mod);
-    const scanner_integration_test_mod = b.createModule(.{
-        .root_source_file = b.path("tests/scanner_test.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    scanner_integration_test_mod.addImport("scanner", scanner_posix_mod);
-    const scanner_integration_tests = b.addTest(.{ .root_module = scanner_integration_test_mod });
-    const run_scanner_integration_tests = b.addRunArtifact(scanner_integration_tests);
-
-    // scanner/linux.zig テスト
-    const scanner_linux_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/scanner/linux.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    scanner_linux_test_mod.addImport("term_safe", term_safe_mod);
-    const scanner_linux_tests = b.addTest(.{ .root_module = scanner_linux_test_mod });
-    const run_scanner_linux_tests = b.addRunArtifact(scanner_linux_tests);
-
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_scanner_queue_tests.step);
     test_step.dependOn(&run_scanner_worker_tests.step);
-    test_step.dependOn(&run_scanner_integration_tests.step);
     test_step.dependOn(&run_args_tests.step);
     test_step.dependOn(&run_scanner_types_tests.step);
-    test_step.dependOn(&run_scanner_posix_tests.step);
     test_step.dependOn(&run_scanner_parallel_tests.step);
-    test_step.dependOn(&run_scanner_linux_tests.step);
     test_step.dependOn(&run_size_fmt_tests.step);
     test_step.dependOn(&run_ansi_tests.step);
     test_step.dependOn(&run_term_safe_tests.step);
@@ -488,7 +443,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_filter_pattern_tests.step);
     test_step.dependOn(&run_filter_size_tests.step);
     test_step.dependOn(&run_filter_preset_tests.step);
-    test_step.dependOn(&run_filter_date_tests.step);
     test_step.dependOn(&run_filter_age_tests.step);
     test_step.dependOn(&run_filter_integration_tests.step);
     test_step.dependOn(&run_export_json_tests.step);

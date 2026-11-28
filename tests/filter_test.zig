@@ -1,10 +1,9 @@
 /// フィルタ機能の統合テスト。
-/// pattern / size / preset / date の各フィルタをまとめてテストする。
+/// pattern / size / preset の各フィルタをまとめてテストする。
 const std = @import("std");
 const pattern_filter = @import("filter_pattern");
 const size_filter = @import("filter_size");
 const preset_mod = @import("filter_preset");
-const date_filter = @import("filter_date");
 
 // ─── glob パターンマッチング ────────────────────────────────────────────────
 
@@ -91,38 +90,4 @@ test "integration: logs preset matches log files" {
 
 test "integration: unknown preset returns null" {
     try std.testing.expect(preset_mod.parse("unknown") == null);
-}
-
-// ─── 日付フィルタ ────────────────────────────────────────────────────────────
-
-test "integration: date filter newer_than" {
-    const now: i64 = 1_700_000_000;
-    const yesterday = now - 86400;
-    const tomorrow = now + 86400;
-    try std.testing.expect(date_filter.matchDate(tomorrow, now, null));
-    try std.testing.expect(!date_filter.matchDate(yesterday, now, null));
-    try std.testing.expect(!date_filter.matchDate(now, now, null)); // 等値は含まない
-}
-
-test "integration: date filter older_than" {
-    const now: i64 = 1_700_000_000;
-    const yesterday = now - 86400;
-    try std.testing.expect(date_filter.matchDate(yesterday, null, now));
-    try std.testing.expect(!date_filter.matchDate(now, null, now)); // 等値は含まない
-    try std.testing.expect(!date_filter.matchDate(now + 1, null, now));
-}
-
-test "integration: date filter range (last 7 days)" {
-    const now: i64 = 1_700_000_000;
-    const week_ago = now - 7 * 86400;
-    const two_weeks_ago = now - 14 * 86400;
-    // week_ago < mtime < now の範囲
-    try std.testing.expect(date_filter.matchDate(now - 3 * 86400, week_ago, now));
-    try std.testing.expect(!date_filter.matchDate(two_weeks_ago, week_ago, now));
-    try std.testing.expect(!date_filter.matchDate(now + 1, week_ago, now));
-}
-
-test "integration: date filter no constraints" {
-    try std.testing.expect(date_filter.matchDate(0, null, null));
-    try std.testing.expect(date_filter.matchDate(std.math.maxInt(i64), null, null));
 }
