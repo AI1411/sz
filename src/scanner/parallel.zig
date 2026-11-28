@@ -120,15 +120,20 @@ pub fn scan(
     const root_node = try allocator.create(worker_mod.ScanNode);
     root_node.* = .{ .name = root_name_copy, .path = root_path };
 
+    // ワーカーは並列に allocator を使うため、呼び出し側の allocator (Arena 等) を
+    // ミューテックスで包む。キューも同じ allocator を共有するので同様に包む。
+    var ts_allocator = std.heap.ThreadSafeAllocator{ .child_allocator = allocator };
+    const shared_allocator = ts_allocator.allocator();
+
     // WorkQueue を初期化してルートをエンキュー
-    var q = queue_mod.WorkQueue.init(allocator);
+    var q = queue_mod.WorkQueue.init(shared_allocator);
     defer q.deinit();
     try q.enqueue(.{ .path = root_path, .context = root_node });
 
     // ワーカーコンテキスト
     var ctx = worker_mod.WorkerContext{
         .queue = &q,
-        .allocator = allocator,
+        .allocator = shared_allocator,
         .root_dev = root_stat.dev,
         .follow_symlinks = options.follow_symlinks,
         .cross_mount = options.cross_mount,
@@ -361,4 +366,33 @@ test "scan: perm_errors incremented for permission denied directory" {
     try std.posix.fchmodat(std.posix.AT.FDCWD, dir_path, 0o755, 0);
 
     try std.testing.expectEqual(@as(u32, 1), result.perm_errors);
+}
+
+test "scan: many dirs with shared arena and multiple workers does not corrupt memory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fanout = 40;
+    var name_buf: [32]u8 = undefined;
+    for (0..fanout) |i| {
+        const a = try std.fmt.bufPrint(&name_buf, "d{d}", .{i});
+        var sub = try tmp.dir.makeOpenPath(a, .{});
+        defer sub.close();
+        for (0..fanout) |j| {
+            const b = try std.fmt.bufPrint(&name_buf, "e{d}", .{j});
+            try sub.makeDir(b);
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const result = try scan(arena.allocator(), path, .{ .jobs = 8, .apparent = true });
+    try std.testing.expectEqual(@as(usize, fanout), result.root.children.len);
+    for (result.root.children) |child| {
+        try std.testing.expectEqual(@as(usize, fanout), child.children.len);
+    }
 }
