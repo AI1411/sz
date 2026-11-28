@@ -1039,9 +1039,9 @@ fn writeFit(writer: anytype, col: *usize, cols: usize, text: []const u8) !void {
 }
 
 fn writeSized(writer: anytype, col: *usize, cols: usize, size_str: []const u8) !void {
-    const width: usize = 7;
+    const width = size_fmt.display_width;
     if (size_str.len < width) {
-        const spaces = "       ";
+        const spaces = "         ";
         try writeFit(writer, col, cols, spaces[0 .. width - size_str.len]);
     }
     try writeFit(writer, col, cols, size_str);
@@ -2288,13 +2288,14 @@ test "regression #95: render stays inside the terminal and truncates long names"
     defer wide_state.deinit();
     var wide_list = try wide_state.buildList();
     defer wide_list.deinit(allocator);
-    var wide_frame = try renderFrame(allocator, &wide_state, wide_list.items, 24, 20);
+    // サイズ列は 9 桁。先頭の装飾のあと、全角 1 文字と省略記号を出すには 22 桁いる。
+    var wide_frame = try renderFrame(allocator, &wide_state, wide_list.items, 24, 22);
     defer wide_frame.deinit(allocator);
     try std.testing.expect(renderedRows(wide_frame.items) <= 24);
-    try std.testing.expect(linesFit(wide_frame.items, 20));
+    try std.testing.expect(linesFit(wide_frame.items, 22));
     try std.testing.expect(std.mem.indexOf(u8, wide_frame.items, wide) == null);
     const wide_line = lineContaining(wide_frame.items, "あ") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(visibleWidth(wide_line) <= 20);
+    try std.testing.expect(visibleWidth(wide_line) <= 22);
 }
 
 test "regression #95: tree bars follow ancestors and the path shows drill-down" {

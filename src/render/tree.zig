@@ -36,7 +36,7 @@ pub fn render(
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, root.total_size);
     try writer.writeAll("  ");
-    try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+    try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
     try writer.writeAll("  ");
     try ansi.writeDir(writer, root.nameSlice(), opts.color);
     try writer.writeByte('\n');
@@ -73,7 +73,7 @@ fn renderEntry(
     try writer.writeAll("  ");
     try writer.writeAll(prefix);
     try writer.writeAll(connector);
-    try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+    try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
     try writer.writeAll("  ");
     try ansi.writeDir(writer, entry.nameSlice(), opts.color);
     try writer.writeAll("  ");
@@ -135,7 +135,7 @@ fn renderChildren(
         try writer.writeAll("  ");
         try writer.writeAll(prefix_buf[0..prefix_len]);
         try writer.writeAll(CONNECTOR_LAST);
-        try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+        try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
         try writer.writeAll("  ");
         try writer.writeAll(name_str);
         try writer.writeAll("  ");
@@ -279,8 +279,8 @@ test "render: color paints directory names, sizes, and bars" {
     var plain = std.io.fixedBufferStream(&plain_buf);
     try render(plain.writer(), &root, .{ .depth = 3, .top = 10, .color = false, .bar_width = 4 }, 0);
     try std.testing.expectEqualStrings(
-        "   1.0 KB  .\n" ++
-            "  └──   512 B  alpha  ▓▓░░  50.0%\n" ++
+        "     1.0 KB  .\n" ++
+            "  └──     512 B  alpha  ▓▓░░  50.0%\n" ++
             "\n  0 files, 0 dirs, 0ms\n",
         plain.getWritten(),
     );
@@ -325,4 +325,30 @@ test "render: footer contains file/dir counts and scan time" {
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "0 files"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "0 dirs"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "42ms"));
+}
+
+fn nameColumn(out: []const u8, name: []const u8) !usize {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, name)) |at| return at;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "render: size column aligns 100.0 MB with 1023.9 KB" {
+    // 100.0 MB は 8 文字、1023.9 KB は 9 文字。幅 7 だと名前の開始位置がずれる。
+    var children = [_]types.DirEntry{
+        makeEntry("wide", 100 * 1024 * 1024, &.{}),
+        makeEntry("nine", 1_048_474, &.{}),
+    };
+    const root = makeEntry(".", children[0].total_size + children[1].total_size, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 1, .top = 10, .color = false, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    try std.testing.expectEqual(try nameColumn(out, "wide"), try nameColumn(out, "nine"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "100.0 MB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "1023.9 KB") != null);
 }

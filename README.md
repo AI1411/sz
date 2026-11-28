@@ -161,7 +161,7 @@ sz --save baseline.json /home/user
 sz --compare baseline.json /home/user
 
 # JSON で出力
-sz --json /var/log | jq '.children[].name'
+sz --json /var/log | jq '.entries[].name'
 ```
 
 ## スクリーンショット

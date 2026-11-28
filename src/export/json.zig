@@ -57,7 +57,7 @@ pub fn render(
     try writer.print("  \"total_dirs\": {d},\n", .{root.dir_count});
     try writer.print("  \"scan_time_ms\": {d},\n", .{opts.scan_time_ms});
     try writer.writeAll("  \"entries\": ");
-    try renderEntries(writer, allocator, root, root.total_size, 1);
+    try renderEntries(writer, allocator, root, "", root.total_size, 1);
     try writer.writeAll("\n}\n");
 }
 
@@ -164,22 +164,35 @@ fn renderEntries(
     writer: anytype,
     allocator: std.mem.Allocator,
     entry: *const types.DirEntry,
-    total_size: u64,
+    parent_path: []const u8,
+    root_total: u64,
     indent: u32,
 ) !void {
     try writer.writeAll("[\n");
     for (entry.children, 0..) |*child, i| {
-        try writeIndent(writer, indent + 1);
-        try writer.writeAll("{\n");
+        const name = child.nameSlice();
+        // CSV と同じく、ルートからのパス。先頭の `./` は付けない。
+        const path = if (parent_path.len == 0)
+            try allocator.dupe(u8, name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent_path, name });
+        defer allocator.free(path);
 
-        const pct: f64 = if (total_size > 0)
-            @as(f64, @floatFromInt(child.total_size)) / @as(f64, @floatFromInt(total_size)) * 100.0
+        // 割合は常にスキャン全体に対する値。CSV と揃える。
+        const pct: f64 = if (root_total > 0)
+            @as(f64, @floatFromInt(child.total_size)) / @as(f64, @floatFromInt(root_total)) * 100.0
         else
             0.0;
 
+        try writeIndent(writer, indent + 1);
+        try writer.writeAll("{\n");
+        try writeIndent(writer, indent + 2);
+        try writer.writeAll("\"name\": ");
+        try writeJsonString(writer, allocator, name);
+        try writer.writeAll(",\n");
         try writeIndent(writer, indent + 2);
         try writer.writeAll("\"path\": ");
-        try writeJsonString(writer, allocator, child.nameSlice());
+        try writeJsonString(writer, allocator, path);
         try writer.writeAll(",\n");
         try writeIndent(writer, indent + 2);
         try writer.print("\"size\": {d},\n", .{child.total_size});
@@ -192,7 +205,7 @@ fn renderEntries(
         try writeIndent(writer, indent + 2);
         try writer.writeAll("\"children\": ");
         if (child.children.len > 0) {
-            try renderEntries(writer, allocator, child, child.total_size, indent + 2);
+            try renderEntries(writer, allocator, child, path, root_total, indent + 2);
         } else {
             try writer.writeAll("[]");
         }
@@ -410,6 +423,7 @@ test "render: escapes strings so output parses as JSON" {
             else => return error.TestUnexpectedResult,
         };
         try std.testing.expect(entry_obj.get("x") == null);
+        try expectJsonString(entry_obj.get("name") orelse return error.TestUnexpectedResult, expected_path);
         try expectJsonString(entry_obj.get("path") orelse return error.TestUnexpectedResult, expected_path);
         switch (entry_obj.get("size") orelse return error.TestUnexpectedResult) {
             .integer => |n| try std.testing.expectEqual(expected_size, n),
@@ -430,10 +444,82 @@ test "render: escapes strings so output parses as JSON" {
         .object => |o| o,
         else => return error.TestUnexpectedResult,
     };
-    try expectJsonString(kid.get("path") orelse return error.TestUnexpectedResult, nested_name);
+    try expectJsonString(kid.get("name") orelse return error.TestUnexpectedResult, nested_name);
+    const nested_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ injected, nested_name });
+    defer std.testing.allocator.free(nested_path);
+    try expectJsonString(kid.get("path") orelse return error.TestUnexpectedResult, nested_path);
     switch (kid.get("size") orelse return error.TestUnexpectedResult) {
         .integer => |n| try std.testing.expectEqual(@as(i64, 3), n),
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(kid.get("x") == null);
+}
+
+fn expectPercentage(value: std.json.Value, expected: f64) !void {
+    switch (value) {
+        .float => |n| try std.testing.expectApproxEqAbs(expected, n, 0.001),
+        .integer => |n| try std.testing.expectApproxEqAbs(expected, @as(f64, @floatFromInt(n)), 0.001),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "render: name, root path, and root percentage match across nested entries" {
+    const grand_name = "lib";
+    const grand = testDir(grand_name, 100);
+    var grand_children = [_]types.DirEntry{grand};
+
+    var child = testDir("src", 400);
+    child.children = &grand_children;
+    var children = [_]types.DirEntry{child};
+
+    const root_name = "root";
+    const root = types.DirEntry{
+        .name = root_name.ptr,
+        .name_len = @intCast(root_name.len),
+        .total_size = 1000,
+        .file_count = 4,
+        .dir_count = 2,
+        .children = &children,
+        .depth = 0,
+    };
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{
+        .root_path = "/var/log",
+        .scan_time_ms = 1,
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    const entries = switch (obj.get("entries") orelse return error.TestUnexpectedResult) {
+        .array => |a| a,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+    const src = switch (entries.items[0]) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJsonString(src.get("name") orelse return error.TestUnexpectedResult, "src");
+    try expectJsonString(src.get("path") orelse return error.TestUnexpectedResult, "src");
+    try expectPercentage(src.get("percentage") orelse return error.TestUnexpectedResult, 40.0);
+
+    const kids = switch (src.get("children") orelse return error.TestUnexpectedResult) {
+        .array => |a| a,
+        else => return error.TestUnexpectedResult,
+    };
+    const lib = switch (kids.items[0]) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJsonString(lib.get("name") orelse return error.TestUnexpectedResult, "lib");
+    try expectJsonString(lib.get("path") orelse return error.TestUnexpectedResult, "src/lib");
+    // 親比なら 25.0。ルート比の 10.0 を CSV と揃える。
+    try expectPercentage(lib.get("percentage") orelse return error.TestUnexpectedResult, 10.0);
 }

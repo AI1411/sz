@@ -109,11 +109,20 @@ fn parseSnapshotEntries(allocator: std.mem.Allocator, items: []const std.json.Va
             else => continue,
         };
 
-        const path_val = obj.get("path") orelse continue;
-        const path = switch (path_val) {
-            .string => |s| try allocator.dupe(u8, s),
-            else => continue,
+        // `name` はディレクトリ名。`path` はルートからのパス。比較は名前で揃える。
+        const chosen: ?[]const u8 = blk: {
+            if (obj.get("name")) |name_val| switch (name_val) {
+                .string => |s| break :blk s,
+                else => {},
+            };
+            if (obj.get("path")) |path_val| switch (path_val) {
+                .string => |s| break :blk s,
+                else => {},
+            };
+            break :blk null;
         };
+        const path_src = chosen orelse continue;
+        const path = try allocator.dupe(u8, path_src);
 
         const size_val = obj.get("size") orelse continue;
         const size: u64 = switch (size_val) {
@@ -521,6 +530,61 @@ test "load: reads snapshot saved by save()" {
     try std.testing.expectEqualStrings("30d", loaded.older.?);
     try std.testing.expectEqual(@as(usize, 1), loaded.exclude.len);
     try std.testing.expectEqualStrings("*.log", loaded.exclude[0]);
+}
+
+test "load: nested snapshot keeps the directory name" {
+    const lib_name = "lib";
+    const lib = types.DirEntry{
+        .name = lib_name.ptr,
+        .name_len = @intCast(lib_name.len),
+        .total_size = 4,
+        .file_count = 1,
+        .dir_count = 0,
+        .children = &.{},
+        .depth = 2,
+    };
+    var lib_children = [_]types.DirEntry{lib};
+    const src_name = "src";
+    const src = types.DirEntry{
+        .name = src_name.ptr,
+        .name_len = @intCast(src_name.len),
+        .total_size = 10,
+        .file_count = 2,
+        .dir_count = 1,
+        .children = &lib_children,
+        .depth = 1,
+    };
+    var src_children = [_]types.DirEntry{src};
+    const root_name = "project";
+    const root = types.DirEntry{
+        .name = root_name.ptr,
+        .name_len = @intCast(root_name.len),
+        .total_size = 10,
+        .file_count = 2,
+        .dir_count = 2,
+        .children = &src_children,
+        .depth = 0,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(snap_path);
+    var full_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const full_path = try std.fmt.bufPrint(&full_buf, "{s}/nested.json", .{snap_path});
+
+    try save(std.testing.allocator, &root, "project", 1, full_path, .{
+        .version = schema_version,
+        .absolute_path = "/home/user/project",
+        .created_at_ms = 1,
+        .options = .{},
+    });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const snap = try load(arena.allocator(), full_path);
+    try std.testing.expectEqualStrings("src", snap.entries[0].path);
+    try std.testing.expectEqualStrings("lib", snap.entries[0].children[0].path);
 }
 
 test "load: invalid file returns error" {
