@@ -67,13 +67,13 @@ pub fn parse(s: []const u8) !u64 {
     if (std.mem.eql(u8, unit_norm, "B")) {
         return num;
     } else if (std.mem.eql(u8, unit_norm, "KB")) {
-        return num * 1024;
+        return std.math.mul(u64, num, 1024) catch return error.InvalidFormat;
     } else if (std.mem.eql(u8, unit_norm, "MB")) {
-        return num * 1024 * 1024;
+        return std.math.mul(u64, num, 1024 * 1024) catch return error.InvalidFormat;
     } else if (std.mem.eql(u8, unit_norm, "GB")) {
-        return num * 1024 * 1024 * 1024;
+        return std.math.mul(u64, num, 1024 * 1024 * 1024) catch return error.InvalidFormat;
     } else if (std.mem.eql(u8, unit_norm, "TB")) {
-        return num * 1024 * 1024 * 1024 * 1024;
+        return std.math.mul(u64, num, 1024 * 1024 * 1024 * 1024) catch return error.InvalidFormat;
     } else {
         return error.InvalidFormat;
     }
@@ -154,4 +154,25 @@ test "parse: invalid format" {
     try std.testing.expectError(error.InvalidFormat, parse("abc"));
     try std.testing.expectError(error.InvalidFormat, parse("100XB"));
     try std.testing.expectError(error.InvalidFormat, parse("100ZZ"));
+}
+
+test "parse: multiplication overflow is invalid" {
+    // 数値自体は u64 に収まるが、単位の乗算で溢れる。
+    // ReleaseFast でもラップした値を返さず InvalidFormat にする。
+    try std.testing.expectError(error.InvalidFormat, parse("99999999999TB"));
+    try std.testing.expectError(error.InvalidFormat, parse("99999999999tb"));
+    try std.testing.expectError(error.InvalidFormat, parse("16777216TB"));
+    try std.testing.expectError(error.InvalidFormat, parse("17179869184GB"));
+    try std.testing.expectError(error.InvalidFormat, parse("17592186044416MB"));
+    try std.testing.expectError(error.InvalidFormat, parse("18014398509481984KB"));
+
+    // 換算後も u64 に収まる最大値はそのまま通る。
+    const one_tb: u64 = 1024 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(one_tb * 16_777_215, try parse("16777215TB"));
+    const one_gb: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(one_gb * 17_179_869_183, try parse("17179869183GB"));
+    const one_mb: u64 = 1024 * 1024;
+    try std.testing.expectEqual(one_mb * 17_592_186_044_415, try parse("17592186044415MB"));
+    const one_kb: u64 = 1024;
+    try std.testing.expectEqual(one_kb * 18_014_398_509_481_983, try parse("18014398509481983KB"));
 }
