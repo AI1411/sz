@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to attach the release to (e.g. v0.1.2)"
+        required: true
 
 permissions:
   contents: write
@@ -15,10 +20,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          # macos-26 イメージの SDK では Zig 0.15 が libSystem をリンクできないため固定
+          - os: macos-15
             target: aarch64-macos
             artifact: sz-macos-arm64
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-macos
             artifact: sz-macos-x86_64
 
@@ -29,6 +35,9 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: "0.15.2"
+
+      - name: Show SDK
+        run: xcrun --show-sdk-version && xcodebuild -version
 
       - name: Build
         run: |
@@ -64,5 +73,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: artifacts/**
           generate_release_notes: true
