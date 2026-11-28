@@ -1,6 +1,6 @@
 .{
     .name = .sz,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .minimum_zig_version = "0.15.0",
 
     .fingerprint = 0xf51ba0e814c3db5f,
