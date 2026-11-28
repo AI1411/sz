@@ -66,8 +66,13 @@ pub const WorkerContext = struct {
     hardlinks: *HardlinkSet,
     /// 辿ったディレクトリシンボリックリンクの (dev, ino)。ループ検出に使う。
     visited: *VisitedSet,
-    /// 権限エラー発生ディレクトリ数 (atomic: 複数スレッドから加算)
+    /// 権限エラー発生パス数 (atomic: 複数スレッドから加算)
+    /// AccessDenied (EACCES) と PermissionDenied (EPERM) の両方を数える。
     perm_errors: std.atomic.Value(u32) = .{ .raw = 0 },
+    /// 権限以外で読み取れなかったパス数 (atomic: 複数スレッドから加算)
+    skip_errors: std.atomic.Value(u32) = .{ .raw = 0 },
+    /// 警告行がワーカー間で混ざらないようにする。
+    warn_mutex: std.Thread.Mutex = .{},
 };
 
 /// このディレクトリ、またはその祖先の名前が --only に一致するか。
@@ -189,9 +194,52 @@ pub const VisitedSet = struct {
     }
 };
 
+fn isPermissionError(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied => true,
+        else => false,
+    };
+}
+
+/// 警告に載せるパス。子エントリがあるときは親のフルパスと結合する。
+fn formatAccessWarning(buf: []u8, dir_path: []const u8, child: ?[]const u8, reason: []const u8) ![]u8 {
+    if (child) |name| {
+        const sep: []const u8 = if (dir_path.len > 0 and dir_path[dir_path.len - 1] == '/') "" else "/";
+        return std.fmt.bufPrint(buf, "sz: warning: cannot access '{s}{s}{s}': {s}\n", .{
+            dir_path, sep, name, reason,
+        });
+    }
+    return std.fmt.bufPrint(buf, "sz: warning: cannot access '{s}': {s}\n", .{ dir_path, reason });
+}
+
+fn writeWarning(ctx: *WorkerContext, dir_path: []const u8, child: ?[]const u8, reason: []const u8) void {
+    ctx.warn_mutex.lock();
+    defer ctx.warn_mutex.unlock();
+
+    var buf: [std.fs.max_path_bytes * 2 + 160]u8 = undefined;
+    const msg = formatAccessWarning(&buf, dir_path, child, reason) catch
+        "sz: warning: cannot access path\n";
+    std.fs.File.stderr().writeAll(msg) catch {};
+}
+
+/// スキャンを不完全にするエラーを警告し、件数に加算する。
+/// 権限エラー（AccessDenied / PermissionDenied）とその他（スキップ）を分ける。
+fn recordScanError(ctx: *WorkerContext, dir_path: []const u8, child: ?[]const u8, err: anyerror) void {
+    if (isPermissionError(err)) {
+        writeWarning(ctx, dir_path, child, "permission denied");
+        _ = ctx.perm_errors.fetchAdd(1, .monotonic);
+    } else {
+        writeWarning(ctx, dir_path, child, @errorName(err));
+        _ = ctx.skip_errors.fetchAdd(1, .monotonic);
+    }
+}
+
 fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []const u8, follow: bool) void {
     const flags: u32 = if (follow) 0 else posix.AT.SYMLINK_NOFOLLOW;
-    const os_stat = posix.fstatat(dir.fd, name, flags) catch return;
+    const os_stat = posix.fstatat(dir.fd, name, flags) catch |err| {
+        recordScanError(ctx, node.path, name, err);
+        return;
+    };
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
         const size: u64 = if (ctx.apparent)
             unsignedStatInt(os_stat.size)
@@ -209,7 +257,9 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
 pub fn workerFn(ctx: *WorkerContext) void {
     while (ctx.queue.dequeue()) |item| {
         defer ctx.queue.finishWorker();
-        processDir(ctx, item) catch {};
+        processDir(ctx, item) catch |err| {
+            recordScanError(ctx, item.path, null, err);
+        };
     }
 }
 
@@ -220,24 +270,16 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
         .iterate = true,
         // リンク由来のパスは末尾がシンボリックリンクなので、辿らないと開けない。
         .no_follow = !node.via_symlink,
-    }) catch |err| switch (err) {
-        error.AccessDenied => {
-            var warn_buf: [512]u8 = undefined;
-            const name = std.fs.path.basename(item.path);
-            const warn_msg = std.fmt.bufPrint(
-                &warn_buf,
-                "sz: warning: cannot access '{s}': permission denied\n",
-                .{name},
-            ) catch "sz: warning: permission denied\n";
-            std.fs.File.stderr().writeAll(warn_msg) catch {};
-            _ = ctx.perm_errors.fetchAdd(1, .monotonic);
-            return;
-        },
-        else => return,
+    }) catch |err| {
+        recordScanError(ctx, item.path, null, err);
+        return;
     };
     defer dir.close();
 
-    const dir_dev = getDeviceId(dir) catch return;
+    const dir_dev = getDeviceId(dir) catch |err| {
+        recordScanError(ctx, item.path, null, err);
+        return;
+    };
     if (!ctx.cross_mount and dir_dev != ctx.root_dev) return;
 
     // ディレクトリ自身の mtime を取得する
@@ -250,10 +292,17 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
     const count_all_files = directorySelectsAllFiles(ctx, node);
 
     var iter = dir.iterate();
-    while (iter.next() catch null) |entry| {
+    while (true) {
+        const entry = iter.next() catch |err| {
+            recordScanError(ctx, item.path, null, err);
+            break;
+        } orelse break;
         var kind = entry.kind;
         if (kind == .unknown) {
-            const st = dir.statFile(entry.name) catch continue;
+            const st = dir.statFile(entry.name) catch |err| {
+                recordScanError(ctx, item.path, entry.name, err);
+                continue;
+            };
             kind = st.kind;
         }
 
@@ -264,7 +313,10 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
             },
             .sym_link => {
                 if (!ctx.follow_symlinks) continue;
-                const st = dir.statFile(entry.name) catch continue;
+                const st = dir.statFile(entry.name) catch |err| {
+                    recordScanError(ctx, item.path, entry.name, err);
+                    continue;
+                };
                 switch (st.kind) {
                     .file => {
                         if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
@@ -272,16 +324,25 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                     },
                     .directory => {
                         // リンク先の (dev, ino)。flags=0 はシンボリックリンクを辿る。
-                        const target = posix.fstatat(dir.fd, entry.name, 0) catch continue;
+                        const target = posix.fstatat(dir.fd, entry.name, 0) catch |err| {
+                            recordScanError(ctx, item.path, entry.name, err);
+                            continue;
+                        };
                         if (!ctx.cross_mount and target.dev != ctx.root_dev) continue;
-                        const first_visit = ctx.visited.claim(target.dev, target.ino) catch continue;
+                        const first_visit = ctx.visited.claim(target.dev, target.ino) catch |err| {
+                            recordScanError(ctx, item.path, entry.name, err);
+                            continue;
+                        };
                         if (!first_visit) {
-                            var warn_buf: [512]u8 = undefined;
+                            var warn_buf: [std.fs.max_path_bytes * 2 + 80]u8 = undefined;
+                            const sep: []const u8 = if (item.path.len > 0 and item.path[item.path.len - 1] == '/') "" else "/";
                             const warn_msg = std.fmt.bufPrint(
                                 &warn_buf,
-                                "sz: warning: symbolic link loop detected at '{s}'\n",
-                                .{entry.name},
+                                "sz: warning: symbolic link loop detected at '{s}{s}{s}'\n",
+                                .{ item.path, sep, entry.name },
                             ) catch "sz: warning: symlink loop detected\n";
+                            ctx.warn_mutex.lock();
+                            defer ctx.warn_mutex.unlock();
                             std.fs.File.stderr().writeAll(warn_msg) catch {};
                             continue;
                         }
@@ -490,4 +551,114 @@ test "getStatMtime: returns positive mtime from real directory" {
     const stat = try posix.fstat(tmp.dir.fd);
     const mtime = getStatMtime(stat);
     try std.testing.expect(mtime > 0);
+}
+
+test "warning names the full path, not only the basename" {
+    var buf: [160]u8 = undefined;
+    const msg = try formatAccessWarning(&buf, "/Users/me/Library/Mail", null, "permission denied");
+    try std.testing.expectEqualStrings(
+        "sz: warning: cannot access '/Users/me/Library/Mail': permission denied\n",
+        msg,
+    );
+
+    const child = try formatAccessWarning(&buf, "/Users/me/Library", "Mail", "NameTooLong");
+    try std.testing.expectEqualStrings(
+        "sz: warning: cannot access '/Users/me/Library/Mail': NameTooLong\n",
+        child,
+    );
+}
+
+fn testingContext(
+    allocator: std.mem.Allocator,
+    q: *queue_mod.WorkQueue,
+    root_dev: posix.dev_t,
+    hardlinks: *HardlinkSet,
+    visited: *VisitedSet,
+) WorkerContext {
+    return .{
+        .queue = q,
+        .allocator = allocator,
+        .root_dev = root_dev,
+        .follow_symlinks = false,
+        .cross_mount = false,
+        .apparent = true,
+        .hardlinks = hardlinks,
+        .visited = visited,
+    };
+}
+
+test "worker: PermissionDenied counts as a permission error, other errors as skips" {
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
+    var ctx = testingContext(allocator, &q, 0, &hardlinks, &visited);
+
+    recordScanError(&ctx, "/Users/me/Library/Mail", null, error.PermissionDenied);
+    try std.testing.expectEqual(@as(u32, 1), ctx.perm_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), ctx.skip_errors.load(.monotonic));
+
+    recordScanError(&ctx, "/tmp/too-deep", null, error.NameTooLong);
+    try std.testing.expectEqual(@as(u32, 1), ctx.perm_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), ctx.skip_errors.load(.monotonic));
+}
+
+test "worker: file stat failure is a skip, not a zero-size success" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    const dir_path_copy = try allocator.dupe(u8, dir_path);
+    defer allocator.free(dir_path_copy);
+
+    var node = ScanNode{ .name = ".", .path = dir_path_copy };
+    var ctx = testingContext(allocator, &q, 0, &hardlinks, &visited);
+
+    accountFile(&ctx, tmp.dir, &node, "missing.txt", false);
+
+    try std.testing.expectEqual(@as(u32, 0), node.file_count.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), node.total_size.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), ctx.skip_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
+}
+
+test "worker: non-permission open failure increments skip_errors" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const allocator = std.testing.allocator;
+    var q = queue_mod.WorkQueue.init(allocator);
+    defer q.deinit();
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &path_buf);
+    const missing_path = try std.fs.path.join(allocator, &.{ dir_path, "missing-dir" });
+    defer allocator.free(missing_path);
+
+    var node = ScanNode{ .name = "missing-dir", .path = missing_path };
+    const root_stat = try posix.fstat(tmp.dir.fd);
+    var ctx = testingContext(allocator, &q, root_stat.dev, &hardlinks, &visited);
+
+    try q.enqueue(.{ .path = missing_path, .context = &node });
+    q.close();
+    workerFn(&ctx);
+
+    try std.testing.expectEqual(@as(u32, 0), ctx.perm_errors.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), ctx.skip_errors.load(.monotonic));
 }

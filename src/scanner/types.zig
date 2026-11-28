@@ -25,8 +25,10 @@ pub const DirEntry = struct {
 /// メモリ管理は呼び出し側の ArenaAllocator で行う（arena.deinit() で一括解放）。
 pub const ScanResult = struct {
     root: DirEntry,
-    /// 権限エラー（EACCES/EPERM）が発生したディレクトリの数。
+    /// 権限エラー（EACCES → AccessDenied、EPERM → PermissionDenied）の件数。
     perm_errors: u32 = 0,
+    /// 権限以外の理由で読み取れず、結果が不完全になったパスの件数。
+    skip_errors: u32 = 0,
 };
 
 test "DirEntry nameSlice" {
