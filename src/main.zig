@@ -29,7 +29,7 @@ const help_text =
     \\OPTIONS:
     \\  -d, --depth <N>        Max display depth (default: 3)
     \\  -t, --top <N>          Max entries per directory (default: 10)
-    \\  -j, --jobs <N>         Parallel worker count (default: CPU cores)
+    \\  -j, --jobs <N>         Parallel worker count (default: CPU cores, max 4x CPU or 256)
     \\      --flat             Flat display sorted by size
     \\  -L, --follow-links     Follow symbolic links
     \\  -x, --cross-mount      Cross mount point boundaries

@@ -42,6 +42,9 @@ pub fn build(b: *std.Build) void {
     const pattern_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
     });
+    const jobs_mod = b.createModule(.{
+        .root_source_file = b.path("src/utils/jobs.zig"),
+    });
 
     // ─── メイン実行ファイル ───────────────────────────────────────────────────
     const exe_mod = b.createModule(.{
@@ -57,6 +60,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("csv_export", csv_export_mod);
     exe_mod.addImport("pattern", pattern_mod);
     exe_mod.addImport("term_safe", term_safe_mod);
+    exe_mod.addImport("jobs", jobs_mod);
 
     const exe = b.addExecutable(.{
         .name = "sz",
@@ -90,6 +94,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("csv_export", csv_export_mod);
     test_mod.addImport("pattern", pattern_mod);
     test_mod.addImport("term_safe", term_safe_mod);
+    test_mod.addImport("jobs", jobs_mod);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -102,6 +107,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    args_test_mod.addImport("jobs", jobs_mod);
     const args_tests = b.addTest(.{ .root_module = args_test_mod });
     const run_args_tests = b.addRunArtifact(args_tests);
 
@@ -133,6 +139,7 @@ pub fn build(b: *std.Build) void {
     scanner_parallel_test_mod.addImport("types", types_mod);
     scanner_parallel_test_mod.addImport("pattern", pattern_mod);
     scanner_parallel_test_mod.addImport("term_safe", term_safe_mod);
+    scanner_parallel_test_mod.addImport("jobs", jobs_mod);
     const scanner_parallel_tests = b.addTest(.{ .root_module = scanner_parallel_test_mod });
     const run_scanner_parallel_tests = b.addRunArtifact(scanner_parallel_tests);
 
@@ -332,6 +339,7 @@ pub fn build(b: *std.Build) void {
     scanner_parallel_mod.addImport("types", types_mod);
     scanner_parallel_mod.addImport("pattern", pattern_mod);
     scanner_parallel_mod.addImport("term_safe", term_safe_mod);
+    scanner_parallel_mod.addImport("jobs", jobs_mod);
     const bench_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/bench_test.zig"),
         .target = target,
@@ -341,6 +349,7 @@ pub fn build(b: *std.Build) void {
     const args_bench_mod = b.createModule(.{
         .root_source_file = b.path("src/utils/args.zig"),
     });
+    args_bench_mod.addImport("jobs", jobs_mod);
     bench_test_mod.addImport("args", args_bench_mod);
     const bench_tests = b.addTest(.{ .root_module = bench_test_mod });
     const run_bench_tests = b.addRunArtifact(bench_tests);

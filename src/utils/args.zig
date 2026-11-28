@@ -1,4 +1,5 @@
 const std = @import("std");
+const jobs_limit = @import("jobs");
 
 pub const Preset = enum { dev, media, logs };
 
@@ -138,10 +139,18 @@ fn parseCore(argv: []const []const u8) !Args {
                 std.debug.print("error: {s} requires a numeric argument\n", .{arg});
                 return error.InvalidArgument;
             }
-            jobs = std.fmt.parseInt(u32, argv[i], 10) catch {
+            const requested = std.fmt.parseInt(u32, argv[i], 10) catch {
                 std.debug.print("error: invalid jobs value '{s}'\n", .{argv[i]});
                 return error.InvalidArgument;
             };
+            const clamped = jobs_limit.clampJobs(requested);
+            if (clamped != requested) {
+                std.debug.print(
+                    "warning: jobs value {d} is outside 1..{d}; using {d}\n",
+                    .{ requested, jobs_limit.jobsCap(), clamped },
+                );
+            }
+            jobs = clamped;
         } else if (std.mem.eql(u8, arg, "--exclude")) {
             i += 1;
             if (i >= argv.len) {
@@ -381,6 +390,20 @@ test "parse --jobs" {
 test "parse -j" {
     const parsed = try parseSlice(&.{ "-j", "1" });
     try std.testing.expectEqual(@as(u32, 1), parsed.jobs.?);
+}
+
+test "parse -j 0 clamps to one worker" {
+    const parsed = try parseSlice(&.{ "-j", "0" });
+    try std.testing.expectEqual(@as(u32, 1), parsed.jobs.?);
+}
+
+test "parse -j above the cap is clamped" {
+    const parsed = try parseSlice(&.{ "-j", "200000" });
+    try std.testing.expectEqual(jobs_limit.clampJobs(200000), parsed.jobs.?);
+    try std.testing.expect(parsed.jobs.? < 200000);
+    try std.testing.expect(parsed.jobs.? <= jobs_limit.max_jobs);
+    const long = try parseSlice(&.{ "--jobs", "200000" });
+    try std.testing.expectEqual(parsed.jobs.?, long.jobs.?);
 }
 
 test "parse --flat" {
