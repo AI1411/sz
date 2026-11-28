@@ -1,3 +1,4 @@
+# version と sha256 は .github/workflows/release.yml がリリース時に成果物へ合わせる。
 class Sz < Formula
   desc "Fast directory size visualizer with TUI mode"
   homepage "https://github.com/AI1411/sz"
