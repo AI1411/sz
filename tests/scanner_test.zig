@@ -221,10 +221,17 @@ test "fixture: deep nested - correct depth" {
 }
 
 test "fixture: empty_dir - zero size and counts" {
+    // git は空ディレクトリを追跡しない。`.gitkeep` を置くと file_count == 0 が崩れるため、
+    // 一時ディレクトリ上に空ディレクトリを作ってスキャンする。
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("empty_dir");
+
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const path = "tests/fixtures/test_tree/empty_dir";
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath("empty_dir", &path_buf);
     const result = try scanner.scan(arena.allocator(), path, .{});
     try std.testing.expectEqual(@as(u64, 0), result.root.total_size);
     try std.testing.expectEqual(@as(u32, 0), result.root.file_count);
