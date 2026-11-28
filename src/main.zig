@@ -146,13 +146,22 @@ pub fn main() !void {
     });
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
 
-    // 権限エラーサマリーを stderr に出力
+    // 権限エラーと、それ以外で読み取れなかったパスのサマリーを stderr に出す。
     if (result.perm_errors > 0) {
         std.debug.print(
             "sz: {d} {s} could not be accessed (permission denied)\n",
             .{
                 result.perm_errors,
                 if (result.perm_errors == 1) "directory" else "directories",
+            },
+        );
+    }
+    if (result.skip_errors > 0) {
+        std.debug.print(
+            "sz: {d} {s} skipped due to errors\n",
+            .{
+                result.skip_errors,
+                if (result.skip_errors == 1) "path" else "paths",
             },
         );
     }
@@ -188,6 +197,7 @@ pub fn main() !void {
             });
             std.process.exit(1);
         }
+        exitIfScanIncomplete(result);
         return;
     }
 
@@ -201,12 +211,14 @@ pub fn main() !void {
         defer out.deinit(allocator);
         try compare_render.render(out.writer(allocator), allocator, &filtered_root, &snap);
         try std.fs.File.stdout().writeAll(out.items);
+        exitIfScanIncomplete(result);
         return;
     }
 
     // --save: JSON スナップショットをファイルに保存
     if (parsed.save_path) |sp| {
         try snapshot.save(allocator, &filtered_root, parsed.path, elapsed_ms, sp);
+        exitIfScanIncomplete(result);
         return;
     }
 
@@ -219,6 +231,7 @@ pub fn main() !void {
             .scan_time_ms = elapsed_ms,
         });
         try std.fs.File.stdout().writeAll(out.items);
+        exitIfScanIncomplete(result);
         return;
     }
 
@@ -230,12 +243,14 @@ pub fn main() !void {
             .root_path = parsed.path,
         });
         try std.fs.File.stdout().writeAll(out.items);
+        exitIfScanIncomplete(result);
         return;
     }
 
     // -i / --interactive: TUIモード
     if (parsed.interactive) {
         try tui.run(allocator, &filtered_root, parsed.path);
+        exitIfScanIncomplete(result);
         return;
     }
 
@@ -256,6 +271,15 @@ pub fn main() !void {
     }
 
     try std.fs.File.stdout().writeAll(out.items);
+    exitIfScanIncomplete(result);
+}
+
+fn scanIsIncomplete(result: types.ScanResult) bool {
+    return result.perm_errors > 0 or result.skip_errors > 0;
+}
+
+fn exitIfScanIncomplete(result: types.ScanResult) void {
+    if (scanIsIncomplete(result)) std.process.exit(1);
 }
 
 fn sizeDescending(_: void, a: types.DirEntry, b: types.DirEntry) bool {
@@ -380,6 +404,22 @@ fn filterTree(
 
 test "main compiles" {
     // placeholder test to satisfy `zig build test`
+}
+
+test "incomplete scan is a failed exit" {
+    const name = "root";
+    const root = types.DirEntry{
+        .name = name.ptr,
+        .name_len = @intCast(name.len),
+        .total_size = 0,
+        .file_count = 0,
+        .dir_count = 0,
+        .children = &.{},
+        .depth = 0,
+    };
+    try std.testing.expect(!scanIsIncomplete(.{ .root = root }));
+    try std.testing.expect(scanIsIncomplete(.{ .root = root, .perm_errors = 1 }));
+    try std.testing.expect(scanIsIncomplete(.{ .root = root, .skip_errors = 1 }));
 }
 
 fn fixtureEntry(

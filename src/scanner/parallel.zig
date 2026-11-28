@@ -180,6 +180,7 @@ pub fn scan(
     // DirEntry ツリーを構築
     const root_entry = try buildDirEntry(allocator, root_node);
     const perm_errors = ctx.perm_errors.load(.monotonic);
+    const skip_errors = ctx.skip_errors.load(.monotonic);
 
     // ScanNode ツリーを解放
     freeScanNodes(allocator, root_node);
@@ -187,7 +188,11 @@ pub fn scan(
     allocator.free(root_node.name);
     allocator.destroy(root_node);
 
-    return types.ScanResult{ .root = root_entry, .perm_errors = perm_errors };
+    return types.ScanResult{
+        .root = root_entry,
+        .perm_errors = perm_errors,
+        .skip_errors = skip_errors,
+    };
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -564,4 +569,53 @@ test "scan: hard links are counted once" {
     const usage = try scan(arena.allocator(), path, .{ .apparent = false, .jobs = 4 });
     const once = diskUsage(big_stat) + diskUsage(solo_stat) + diskUsage(linked_stat);
     try std.testing.expectEqual(once, usage.root.total_size);
+}
+
+test "scan: path past the open limit is a skip, not a successful scan" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile("visible.txt", .{});
+        defer f.close();
+        try f.writeAll("ok");
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = try tmp.dir.realpath(".", &path_buf);
+
+    // ディレクトリ fd 経由なら絶対パスが PATH_MAX を超えても作成できる。
+    // スキャナーは絶対パスで開くので、その階層は読めずに不完全になる。
+    const component = "d" ** 200;
+    var logical: usize = root_path.len;
+    var current: std.fs.Dir = tmp.dir;
+    var extra: std.ArrayList(std.fs.Dir) = .{};
+    defer {
+        for (extra.items) |*d| d.close();
+        extra.deinit(std.testing.allocator);
+    }
+
+    var created_overlong = false;
+    var level: usize = 0;
+    while (level < 64) : (level += 1) {
+        current.makeDir(component) catch break;
+        const child = current.openDir(component, .{}) catch break;
+        try extra.append(std.testing.allocator, child);
+        current = child;
+        logical += 1 + component.len;
+        if (logical > std.fs.max_path_bytes) {
+            created_overlong = true;
+            break;
+        }
+    }
+    try std.testing.expect(created_overlong);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const result = try scan(arena.allocator(), root_path, .{ .apparent = true, .jobs = 1 });
+    try std.testing.expect(result.skip_errors > 0);
+    try std.testing.expectEqual(@as(u32, 0), result.perm_errors);
+    try std.testing.expectEqual(@as(u32, 1), result.root.file_count);
+    try std.testing.expectEqual(@as(u64, 2), result.root.total_size);
 }
