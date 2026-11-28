@@ -207,6 +207,20 @@ pub fn main() !void {
             std.debug.print("error: failed to load snapshot '{s}': {s}\n", .{ cp, @errorName(err) });
             std.process.exit(1);
         };
+        const abs_path = resolveAbsolute(allocator, parsed.path);
+        var warnings: std.ArrayList(u8) = .{};
+        defer warnings.deinit(allocator);
+        try snapshot.writeAssumptionWarnings(
+            warnings.writer(allocator),
+            &snap,
+            parsed.path,
+            abs_path,
+            currentScanOptions(&parsed),
+        );
+        if (warnings.items.len > 0) {
+            std.debug.print("{s}", .{warnings.items});
+        }
+
         var out: std.ArrayList(u8) = .{};
         defer out.deinit(allocator);
         try compare_render.render(out.writer(allocator), allocator, &filtered_root, &snap);
@@ -217,7 +231,12 @@ pub fn main() !void {
 
     // --save: JSON スナップショットをファイルに保存
     if (parsed.save_path) |sp| {
-        try snapshot.save(allocator, &filtered_root, parsed.path, elapsed_ms, sp);
+        try snapshot.save(allocator, &filtered_root, parsed.path, elapsed_ms, sp, .{
+            .version = snapshot.schema_version,
+            .absolute_path = resolveAbsolute(allocator, parsed.path),
+            .created_at_ms = std.time.milliTimestamp(),
+            .options = currentScanOptions(&parsed),
+        });
         exitIfScanIncomplete(result);
         return;
     }
@@ -280,6 +299,23 @@ fn scanIsIncomplete(result: types.ScanResult) bool {
 
 fn exitIfScanIncomplete(result: types.ScanResult) void {
     if (scanIsIncomplete(result)) std.process.exit(1);
+}
+
+fn resolveAbsolute(allocator: std.mem.Allocator, path: []const u8) []const u8 {
+    return std.fs.cwd().realpathAlloc(allocator, path) catch path;
+}
+
+fn currentScanOptions(parsed: *const args_mod.Args) json_export.ScanOptions {
+    return .{
+        .apparent = parsed.apparent,
+        .follow_links = parsed.follow_links,
+        .cross_mount = parsed.cross_mount,
+        .min_size = parsed.min_size_str,
+        .max_size = parsed.max_size_str,
+        .older = parsed.older_str,
+        .exclude = parsed.excludePatterns(),
+        .only = parsed.onlyPatterns(),
+    };
 }
 
 fn sizeDescending(_: void, a: types.DirEntry, b: types.DirEntry) bool {

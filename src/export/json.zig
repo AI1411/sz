@@ -1,12 +1,34 @@
 const std = @import("std");
 const types = @import("types");
 
+/// スキャン結果を変えるオプション。スナップショットの前提として保存する。
+pub const ScanOptions = struct {
+    apparent: bool = false,
+    follow_links: bool = false,
+    cross_mount: bool = false,
+    min_size: ?[]const u8 = null,
+    max_size: ?[]const u8 = null,
+    older: ?[]const u8 = null,
+    exclude: []const []const u8 = &.{},
+    only: []const []const u8 = &.{},
+};
+
+/// `--save` のときだけ JSON に足す、比較の前提。
+pub const SnapshotMeta = struct {
+    version: u32,
+    absolute_path: []const u8,
+    created_at_ms: i64,
+    options: ScanOptions,
+};
+
 /// JSON 出力オプション
 pub const JsonOptions = struct {
     /// スキャン対象ルートパス
     root_path: []const u8,
     /// スキャン所要時間 (ms)
     scan_time_ms: i64,
+    /// 指定したとき、スナップショットの前提を JSON に書く。`--json` では null。
+    snapshot: ?SnapshotMeta = null,
 };
 
 /// DirEntry ツリーを JSON 形式で writer に出力する。
@@ -18,7 +40,19 @@ pub fn render(
 ) !void {
     _ = allocator;
     try writer.writeAll("{\n");
-    try writer.print("  \"root\": \"{s}\",\n", .{opts.root_path});
+    if (opts.snapshot) |meta| {
+        try writer.print("  \"version\": {d},\n", .{meta.version});
+        try writer.writeAll("  \"absolute_path\": ");
+        try writeJsonString(writer, meta.absolute_path);
+        try writer.writeAll(",\n");
+        try writer.print("  \"created_at_ms\": {d},\n", .{meta.created_at_ms});
+        try writer.writeAll("  \"options\": ");
+        try writeScanOptions(writer, meta.options);
+        try writer.writeAll(",\n");
+    }
+    try writer.writeAll("  \"root\": ");
+    try writeJsonString(writer, opts.root_path);
+    try writer.writeAll(",\n");
     try writer.print("  \"total_size\": {d},\n", .{root.total_size});
     try writer.print("  \"total_files\": {d},\n", .{root.file_count});
     try writer.print("  \"total_dirs\": {d},\n", .{root.dir_count});
@@ -26,6 +60,70 @@ pub fn render(
     try writer.writeAll("  \"entries\": ");
     try renderEntries(writer, root, root.total_size, 1);
     try writer.writeAll("\n}\n");
+}
+
+fn writeScanOptions(writer: anytype, options: ScanOptions) !void {
+    try writer.writeAll("{\n");
+    try writer.print("    \"apparent\": {s},\n", .{boolJson(options.apparent)});
+    try writer.print("    \"follow_links\": {s},\n", .{boolJson(options.follow_links)});
+    try writer.print("    \"cross_mount\": {s},\n", .{boolJson(options.cross_mount)});
+    try writer.writeAll("    \"min\": ");
+    try writeJsonOptionalString(writer, options.min_size);
+    try writer.writeAll(",\n");
+    try writer.writeAll("    \"max\": ");
+    try writeJsonOptionalString(writer, options.max_size);
+    try writer.writeAll(",\n");
+    try writer.writeAll("    \"older\": ");
+    try writeJsonOptionalString(writer, options.older);
+    try writer.writeAll(",\n");
+    try writer.writeAll("    \"exclude\": ");
+    try writeJsonStringArray(writer, options.exclude);
+    try writer.writeAll(",\n");
+    try writer.writeAll("    \"only\": ");
+    try writeJsonStringArray(writer, options.only);
+    try writer.writeAll("\n  }");
+}
+
+fn boolJson(value: bool) []const u8 {
+    return if (value) "true" else "false";
+}
+
+fn writeJsonOptionalString(writer: anytype, value: ?[]const u8) !void {
+    if (value) |s| {
+        try writeJsonString(writer, s);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeJsonStringArray(writer: anytype, items: []const []const u8) !void {
+    try writer.writeByte('[');
+    for (items, 0..) |item, i| {
+        if (i != 0) try writer.writeAll(", ");
+        try writeJsonString(writer, item);
+    }
+    try writer.writeByte(']');
+}
+
+fn writeJsonString(writer: anytype, value: []const u8) !void {
+    try writer.writeByte('"');
+    for (value) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{@as(u16, c)});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
 }
 
 fn renderEntries(
