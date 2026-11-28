@@ -7,7 +7,7 @@ const compare_render = @import("render/compare.zig");
 const tui = @import("render/tui.zig");
 const size_fmt = @import("size_fmt");
 const types = @import("types");
-const pattern_filter = @import("filter/pattern.zig");
+const pattern_filter = @import("pattern");
 const size_filter = @import("filter/size.zig");
 const age_filter = @import("filter/age.zig");
 const preset_mod = @import("filter/preset.zig");
@@ -53,7 +53,9 @@ const help_text =
     \\FILTERS:
     \\  Entries removed by --exclude, --only, --min, --max, --older, or --preset
     \\  are left out of totals, file and directory counts, percentage bars, and
-    \\  --assert-max. Files that sit directly inside a kept directory still count.
+    \\  --assert-max. Files directly inside a kept directory still count.
+    \\  --only and the media/logs presets count only matching files. Extensions
+    \\  match without regard to ASCII case.
     \\
 ;
 
@@ -140,6 +142,7 @@ pub fn main() !void {
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .apparent = parsed.apparent,
+        .only_patterns = parsed.onlyPatterns(),
     });
     const elapsed_ms = std.time.milliTimestamp() - start_ms;
 
@@ -297,7 +300,8 @@ fn directContribution(entry: *const types.DirEntry) DirectContribution {
 
 /// DirEntry ツリーを再帰的にフィルタリングして新しいツリーを返す。
 /// 除外したエントリは合計サイズ・ファイル数・ディレクトリ数に含めない。
-/// ディレクトリ直下のファイルは残す。--assert-max と割合バーはこの再集計値を使う。
+/// --exclude / --min / --max / --older では、残したディレクトリ直下のファイルは残す。
+/// --only のファイルはスキャン時に絞り込んである。--assert-max と割合バーはこの再集計値を使う。
 fn filterTree(
     allocator: std.mem.Allocator,
     entry: *const types.DirEntry,
@@ -318,11 +322,11 @@ fn filterTree(
             order_changed = true;
             continue;
         }
-        // --only: マッチしなければ除外
-        if (only_patterns.len > 0 and !pattern_filter.matchAny(only_patterns, name)) {
-            // only フィルタは子ノードをスキップするが、孫以降は個別評価のため再帰は続ける
+        // --only: ディレクトリ名が一致しなければ、一致ファイルを持つ子孫だけ残す。
+        // ファイルはツリーに載らないため、スキャン時にパターンへ一致したものだけが file_count に入る。
+        if (only_patterns.len > 0 and !pattern_filter.matchAnyIgnoreCase(only_patterns, name)) {
             const sub = try filterTree(allocator, child, exclude_patterns, only_patterns, min_size, max_size, older_days, now_sec);
-            if (sub.children.len == 0) {
+            if (sub.children.len == 0 and sub.file_count == 0) {
                 order_changed = true;
                 continue;
             }
@@ -519,4 +523,114 @@ test "filterTree: no filters keep aggregates and child order" {
     try std.testing.expectEqual(@as(usize, 2), filtered.children.len);
     try std.testing.expectEqualStrings("a", filtered.children[0].nameSlice());
     try std.testing.expectEqualStrings("b", filtered.children[1].nameSlice());
+}
+
+fn writeTemp(dir: std.fs.Dir, name: []const u8, body: []const u8) !void {
+    const file = try dir.createFile(name, .{});
+    defer file.close();
+    try file.writeAll(body);
+}
+
+// ファイルは DirEntry にならない。--only / media / logs はスキャン時にファイル名で絞り、
+// 一致ファイルを持つディレクトリだけをツリーに残す。拡張子の大文字小文字は区別しない。
+test "only and media/logs presets aggregate matching files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makeDir("logs");
+    try tmp.dir.makeDir("media");
+    try tmp.dir.makeDir("keep");
+    {
+        var logs = try tmp.dir.openDir("logs", .{});
+        defer logs.close();
+        try writeTemp(logs, "app.log", "logdata!"); // 8
+        try writeTemp(logs, "DEBUG.LOG", "ZZ"); // 2
+        try writeTemp(logs, "app.log.1", "rot1"); // 4
+    }
+    {
+        var media = try tmp.dir.openDir("media", .{});
+        defer media.close();
+        try writeTemp(media, "x.mp4", "12345"); // 5
+        try writeTemp(media, "photo.JPG", "ab"); // 2
+    }
+    {
+        var keep = try tmp.dir.openDir("keep", .{});
+        defer keep.close();
+        try writeTemp(keep, "data.bin", "abcdef"); // 6
+        try writeTemp(keep, "other.txt", "hi"); // 2
+    }
+    try writeTemp(tmp.dir, "notes.txt", "nope"); // 4
+    try writeTemp(tmp.dir, "root.log", "xyz"); // 3
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const alloc = arena_inst.allocator();
+
+    const log_only = [_][]const u8{"*.log"};
+    const log_scan = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 2,
+        .only_patterns = &log_only,
+    });
+    const log_filtered = try filterTree(alloc, &log_scan.root, &.{}, &log_only, null, null, null, 0);
+    // app.log + DEBUG.LOG + root.log。app.log.1 / mp4 / notes は含めない。
+    try std.testing.expectEqual(@as(u64, 13), log_filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 3), log_filtered.file_count);
+    try std.testing.expectEqual(@as(u32, 1), log_filtered.dir_count);
+    try std.testing.expectEqual(@as(usize, 1), log_filtered.children.len);
+    try std.testing.expectEqualStrings("logs", log_filtered.children[0].nameSlice());
+    try std.testing.expectEqual(@as(u64, 10), log_filtered.children[0].total_size);
+    try std.testing.expectEqual(@as(u32, 2), log_filtered.children[0].file_count);
+
+    var json_out: std.ArrayList(u8) = .{};
+    defer json_out.deinit(alloc);
+    try json_export.render(json_out.writer(alloc), alloc, &log_filtered, .{
+        .root_path = path,
+        .scan_time_ms = 0,
+    });
+    try std.testing.expect(std.mem.indexOf(u8, json_out.items, "\"path\": \"logs\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_out.items, "\"total_size\": 13") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_out.items, "\"path\": \"media\"") == null);
+
+    const media_scan = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 2,
+        .only_patterns = &preset_mod.media_only,
+    });
+    const media_filtered = try filterTree(alloc, &media_scan.root, &.{}, &preset_mod.media_only, null, null, null, 0);
+    // x.mp4 + photo.JPG。ログとテキストは含めない。
+    try std.testing.expectEqual(@as(u64, 7), media_filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 2), media_filtered.file_count);
+    try std.testing.expectEqual(@as(usize, 1), media_filtered.children.len);
+    try std.testing.expectEqualStrings("media", media_filtered.children[0].nameSlice());
+    try std.testing.expectEqual(@as(u64, 7), media_filtered.children[0].total_size);
+
+    const logs_scan = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 2,
+        .only_patterns = &preset_mod.logs_only,
+    });
+    const logs_filtered = try filterTree(alloc, &logs_scan.root, &.{}, &preset_mod.logs_only, null, null, null, 0);
+    // *.log と *.log.*。root.log を含む。
+    try std.testing.expectEqual(@as(u64, 17), logs_filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 4), logs_filtered.file_count);
+    try std.testing.expectEqual(@as(usize, 1), logs_filtered.children.len);
+    try std.testing.expectEqualStrings("logs", logs_filtered.children[0].nameSlice());
+    try std.testing.expectEqual(@as(u64, 14), logs_filtered.children[0].total_size);
+
+    const keep_only = [_][]const u8{"keep"};
+    const keep_scan = try scanner.scan(alloc, path, .{
+        .apparent = true,
+        .jobs = 2,
+        .only_patterns = &keep_only,
+    });
+    const keep_filtered = try filterTree(alloc, &keep_scan.root, &.{}, &keep_only, null, null, null, 0);
+    try std.testing.expectEqual(@as(u64, 8), keep_filtered.total_size);
+    try std.testing.expectEqual(@as(u32, 2), keep_filtered.file_count);
+    try std.testing.expectEqual(@as(usize, 1), keep_filtered.children.len);
+    try std.testing.expectEqualStrings("keep", keep_filtered.children[0].nameSlice());
+    try std.testing.expectEqual(@as(u64, 8), keep_filtered.children[0].total_size);
 }

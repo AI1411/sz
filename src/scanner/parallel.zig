@@ -18,6 +18,9 @@ pub const ScanOptions = struct {
     jobs: ?u32 = null,
     /// true = ファイルサイズ(st_size)を使用、false = ディスク使用量(st_blocks × 512)
     apparent: bool = false,
+    /// --only / media / logs。空なら全ファイルを集計する。
+    /// ファイル名は大文字小文字を区別しない。ディレクトリ名が一致したときは中身を全て集計する。
+    only_patterns: []const []const u8 = &.{},
 };
 
 fn sizeDescending(_: void, a: types.DirEntry, b: types.DirEntry) bool {
@@ -138,6 +141,7 @@ pub fn scan(
         .follow_symlinks = options.follow_symlinks,
         .cross_mount = options.cross_mount,
         .apparent = options.apparent,
+        .only_patterns = options.only_patterns,
     };
 
     // ワーカー数を決定: --jobs 指定があればその値、なければ CPU コア数（最低1スレッド）

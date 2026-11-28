@@ -33,6 +33,11 @@ pub fn build(b: *std.Build) void {
     shared_snapshot_mod.addImport("types", types_mod);
     shared_snapshot_mod.addImport("json_export", json_export_mod);
 
+    // filter/pattern.zig: スキャナが --only をファイル名に適用する
+    const pattern_mod = b.createModule(.{
+        .root_source_file = b.path("src/filter/pattern.zig"),
+    });
+
     // ─── メイン実行ファイル ───────────────────────────────────────────────────
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -45,6 +50,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("snapshot", shared_snapshot_mod);
     exe_mod.addImport("json_export", json_export_mod);
     exe_mod.addImport("csv_export", csv_export_mod);
+    exe_mod.addImport("pattern", pattern_mod);
 
     const exe = b.addExecutable(.{
         .name = "sz",
@@ -76,6 +82,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("snapshot", shared_snapshot_mod);
     test_mod.addImport("json_export", json_export_mod);
     test_mod.addImport("csv_export", csv_export_mod);
+    test_mod.addImport("pattern", pattern_mod);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
@@ -116,6 +123,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     scanner_parallel_test_mod.addImport("types", types_mod);
+    scanner_parallel_test_mod.addImport("pattern", pattern_mod);
     const scanner_parallel_tests = b.addTest(.{ .root_module = scanner_parallel_test_mod });
     const run_scanner_parallel_tests = b.addRunArtifact(scanner_parallel_tests);
 
@@ -298,6 +306,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/scanner/parallel.zig"),
     });
     scanner_parallel_mod.addImport("types", types_mod);
+    scanner_parallel_mod.addImport("pattern", pattern_mod);
     const bench_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/bench_test.zig"),
         .target = target,
@@ -326,6 +335,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    scanner_worker_test_mod.addImport("pattern", pattern_mod);
     const scanner_worker_tests = b.addTest(.{ .root_module = scanner_worker_test_mod });
     const run_scanner_worker_tests = b.addRunArtifact(scanner_worker_tests);
 
