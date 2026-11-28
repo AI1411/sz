@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     args_test_mod.addImport("jobs", jobs_mod);
+    args_test_mod.addImport("size_fmt", size_fmt_mod);
     const args_tests = b.addTest(.{ .root_module = args_test_mod });
     const run_args_tests = b.addRunArtifact(args_tests);
 
@@ -259,6 +260,18 @@ pub fn build(b: *std.Build) void {
     const access_error_tests = b.addTest(.{ .root_module = access_error_test_mod });
     const run_access_error_tests = b.addRunArtifact(access_error_tests);
 
+    // 排他的な出力と、スキャン前の値検証の回帰テスト。
+    const option_conflict_options = b.addOptions();
+    option_conflict_options.addOptionPath("sz_exe", exe.getEmittedBin());
+    const option_conflict_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/option_conflict_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    option_conflict_test_mod.addOptions("build_options", option_conflict_options);
+    const option_conflict_tests = b.addTest(.{ .root_module = option_conflict_test_mod });
+    const run_option_conflict_tests = b.addRunArtifact(option_conflict_tests);
+
     // filter/pattern.zig テスト
     const filter_pattern_test_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
@@ -381,6 +394,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/utils/args.zig"),
     });
     args_bench_mod.addImport("jobs", jobs_mod);
+    args_bench_mod.addImport("size_fmt", size_fmt_mod);
     bench_test_mod.addImport("args", args_bench_mod);
     const bench_tests = b.addTest(.{ .root_module = bench_test_mod });
     const run_bench_tests = b.addRunArtifact(bench_tests);
@@ -459,6 +473,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tui_tests.step);
     test_step.dependOn(&run_interactive_tty_tests.step);
     test_step.dependOn(&run_access_error_tests.step);
+    test_step.dependOn(&run_option_conflict_tests.step);
 
     // ─── ベンチマーク ─────────────────────────────────────────────────────────
     const bench_step = b.step("bench", "Run benchmark tests");
