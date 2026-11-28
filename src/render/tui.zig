@@ -172,6 +172,10 @@ const Key = enum {
     down,
     left,
     right,
+    home,
+    end,
+    page_up,
+    page_down,
     enter,
     sort, // s: ソート切替
     delete, // d: 削除操作
@@ -183,33 +187,151 @@ const Key = enum {
     unknown,
 };
 
-/// 読み取ったバイト列を Key に変換する。
-fn decodeKey(buf: []const u8) Key {
-    if (buf.len == 0) return .unknown;
-    if (buf[0] == 0x03) return .ctrl_c;
-    if (buf[0] == 'q' or buf[0] == 'Q') return .quit;
-    if (buf[0] == '\r' or buf[0] == '\n') return .enter;
-    if (buf[0] == 's' or buf[0] == 'S') return .sort;
-    if (buf[0] == 'd' or buf[0] == 'D') return .delete;
-    if (buf[0] == 'y' or buf[0] == 'Y') return .confirm_yes;
-    if (buf[0] == 'n' or buf[0] == 'N') return .confirm_no;
+/// 1 回の read に複数キーが載ることと、ESC シーケンスが分割して届くことに備えた入力バッファ。
+const KeyParser = struct {
+    buf: [128]u8 = undefined,
+    len: usize = 0,
 
-    // ESC シーケンス (例: \x1b[A = 上矢印)
-    if (buf[0] == 0x1b) {
-        if (buf.len == 1) return .escape; // 単独 ESC
-        if (buf.len >= 3 and buf[1] == '[') {
-            return switch (buf[2]) {
-                'A' => .up,
-                'B' => .down,
-                'C' => .right,
-                'D' => .left,
-                else => .unknown,
-            };
-        }
-        return .escape;
+    fn push(self: *KeyParser, bytes: []const u8) void {
+        const n = @min(bytes.len, self.buf.len - self.len);
+        if (n == 0) return;
+        @memcpy(self.buf[self.len..][0..n], bytes[0..n]);
+        self.len += n;
     }
 
-    return .unknown;
+    /// 先頭が完成したキーならそれを返す。途中の ESC シーケンスなら null。
+    fn take(self: *KeyParser) ?Key {
+        const parsed = classifyKey(self.buf[0..self.len]) orelse return null;
+        self.consume(parsed.consumed);
+        return parsed.key;
+    }
+
+    /// 続きが来ないと分かったときに呼ぶ。単独 ESC はキャンセル、途中のシーケンスは捨てる。
+    fn flushIncomplete(self: *KeyParser) Key {
+        if (self.len == 1 and self.buf[0] == 0x1b) {
+            self.consume(1);
+            return .escape;
+        }
+        self.len = 0;
+        return .unknown;
+    }
+
+    fn consume(self: *KeyParser, n: usize) void {
+        const rest = self.len - n;
+        std.mem.copyForwards(u8, self.buf[0..rest], self.buf[n..][0..rest]);
+        self.len = rest;
+    }
+};
+
+const ClassifiedKey = struct {
+    key: Key,
+    consumed: usize,
+};
+
+/// CSI / SS3 の終端。パラメータと中間バイトの次に来る 1 バイト。
+fn isEscFinal(b: u8) bool {
+    return b >= 0x40 and b <= 0x7E;
+}
+
+fn classifyKey(buf: []const u8) ?ClassifiedKey {
+    if (buf.len == 0) return null;
+    if (buf[0] != 0x1b) return .{ .key = keyFromByte(buf[0]), .consumed = 1 };
+    if (buf.len == 1) return null;
+    if (buf[1] == '[') return classifyCsi(buf);
+    if (buf[1] == 'O') {
+        if (buf.len < 3) return null;
+        return .{ .key = keyFromSs3(buf[2]), .consumed = 3 };
+    }
+    // ESC の次がシーケンスでなければ、ESC 自体が 1 キー。残りは次のキー。
+    return .{ .key = .escape, .consumed = 1 };
+}
+
+fn classifyCsi(buf: []const u8) ?ClassifiedKey {
+    if (buf.len < 3) return null;
+    var i: usize = 2;
+    while (i < buf.len) : (i += 1) {
+        const b = buf[i];
+        if (isEscFinal(b)) {
+            return .{ .key = keyFromCsi(buf[2 .. i + 1]), .consumed = i + 1 };
+        }
+        // パラメータ 0x30-0x3F、中間バイト 0x20-0x2F 以外はシーケンスではない。
+        if (b < 0x20 or b > 0x3F or i - 2 >= 32) {
+            return .{ .key = .escape, .consumed = 1 };
+        }
+    }
+    return null;
+}
+
+fn keyFromByte(b: u8) Key {
+    return switch (b) {
+        0x03 => .ctrl_c,
+        'q', 'Q' => .quit,
+        '\r', '\n' => .enter,
+        's', 'S' => .sort,
+        'd', 'D' => .delete,
+        'y', 'Y' => .confirm_yes,
+        'n', 'N' => .confirm_no,
+        'k', 'K' => .up,
+        'j', 'J' => .down,
+        else => .unknown,
+    };
+}
+
+fn keyFromSs3(b: u8) Key {
+    return switch (b) {
+        'A' => .up,
+        'B' => .down,
+        'C' => .right,
+        'D' => .left,
+        'H' => .home,
+        'F' => .end,
+        else => .unknown,
+    };
+}
+
+fn keyFromCsi(body: []const u8) Key {
+    if (body.len == 0) return .unknown;
+    const final = body[body.len - 1];
+    if (final == '~') {
+        const code = csiCode(body[0 .. body.len - 1]);
+        return switch (code) {
+            1, 7 => .home,
+            4, 8 => .end,
+            5 => .page_up,
+            6 => .page_down,
+            else => .unknown,
+        };
+    }
+    return switch (final) {
+        'A' => .up,
+        'B' => .down,
+        'C' => .right,
+        'D' => .left,
+        'H' => .home,
+        'F' => .end,
+        else => .unknown,
+    };
+}
+
+/// `~` の前の番号。修飾キー `5;3` は `;` の前だけを見る。
+fn csiCode(body: []const u8) u16 {
+    var n: u16 = 0;
+    var any = false;
+    for (body) |b| {
+        if (b == ';') break;
+        if (b < '0' or b > '9') return 0;
+        any = true;
+        n = n *| 10 +| (b - '0');
+    }
+    return if (any) n else 0;
+}
+
+/// 読み取ったバイト列の先頭キー。テストと、1 チャンクが 1 キーのとき用。
+fn decodeKey(buf: []const u8) Key {
+    var parser = KeyParser{};
+    parser.push(buf);
+    if (parser.take()) |key| return key;
+    return parser.flushIncomplete();
 }
 
 /// Ctrl-C は削除確認中でも TUI を終了する。q は確認中ならキャンセルのまま。
@@ -218,17 +340,82 @@ fn shouldLeaveTui(key: Key, confirm_delete: bool) bool {
     return key == .quit and !confirm_delete;
 }
 
-/// stdin から1キーを読み取り Key に変換する
-fn readKey() !Key {
-    var buf: [4]u8 = undefined;
-    const n = posix.read(STDIN_FD, &buf) catch |err| {
-        // SIGWINCH 等によるシステムコール割り込みは無視して再描画させる
-        if (err == error.Interrupted) return .unknown;
-        return err;
+/// 矢印・j/k・Home/End・PageUp/PageDown の移動先。page_rows が 0 のときは 1 行ずつ。
+fn cursorAfter(cursor: usize, len: usize, key: Key, page_rows: usize) usize {
+    if (len == 0) return 0;
+    const last = len - 1;
+    const page = if (page_rows == 0) 1 else page_rows;
+    return switch (key) {
+        .up => if (cursor == 0) 0 else cursor - 1,
+        .down => if (cursor >= last) last else cursor + 1,
+        .home => 0,
+        .end => last,
+        .page_up => if (cursor > page) cursor - page else 0,
+        .page_down => blk: {
+            const next = cursor +| page;
+            break :blk if (next > last) last else next;
+        },
+        else => if (cursor > last) last else cursor,
     };
-    // 0 バイトは EOF。unknown のままだと切断後も read がすぐ返り、再描画が止まらない。
-    if (n == 0) return .quit;
-    return decodeKey(buf[0..n]);
+}
+
+/// 分割された ESC シーケンスの続きを待つ。端末はシーケンスを続けて送るが、SSH では read が分かれる。
+const esc_seq_wait_ms: i32 = 200;
+
+const InputWait = enum { ready, timeout };
+
+fn waitForInput(timeout_ms: i32) !InputWait {
+    var fds = [_]posix.pollfd{.{
+        .fd = STDIN_FD,
+        .events = posix.POLL.IN,
+        .revents = 0,
+    }};
+    // EINTR は poll 側でやり直す。ここは「続報が来たか」だけを見る。
+    const n = try posix.poll(&fds, timeout_ms);
+    if (n == 0) return .timeout;
+    return .ready;
+}
+
+/// read の余りと、まだ終端が来ていない ESC シーケンスを次の呼び出しまで保持する。
+var input_parser = KeyParser{};
+
+/// stdin を差し替えるテストが並列でもバッファと fd を壊さないようにする。
+var stdin_test_lock: std.Thread.Mutex = .{};
+
+fn beginStdinTest() void {
+    stdin_test_lock.lock();
+    input_parser = .{};
+}
+
+fn endStdinTest() void {
+    input_parser = .{};
+    stdin_test_lock.unlock();
+}
+
+/// stdin から 1 キーを読む。同じ read に載った後続キーはバッファに残し、次の呼び出しで返す。
+fn readKey() !Key {
+    while (true) {
+        if (input_parser.take()) |key| return key;
+
+        if (input_parser.len > 0) {
+            switch (try waitForInput(esc_seq_wait_ms)) {
+                .timeout => return input_parser.flushIncomplete(),
+                .ready => {},
+            }
+        }
+
+        const n = posix.read(STDIN_FD, input_parser.buf[input_parser.len..]) catch |err| {
+            // SIGWINCH 等によるシステムコール割り込みは無視して再描画させる
+            if (err == error.Interrupted) return .unknown;
+            return err;
+        };
+        // 0 バイトは EOF。unknown のままだと切断後も read がすぐ返り、再描画が止まらない。
+        if (n == 0) {
+            if (input_parser.len > 0) return input_parser.flushIncomplete();
+            return .quit;
+        }
+        input_parser.len += n;
+    }
 }
 
 // ─── 表示アイテムリスト ────────────────────────────────────────────────────────
@@ -881,7 +1068,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
     var header_buf: [160]u8 = undefined;
     const keys = std.fmt.bufPrint(
         &header_buf,
-        "  [↑↓] nav [Enter] expand [←→] drill [s] sort:{s} [d] del [q/^C] quit",
+        "  [↑↓/jk] nav [Enter] expand [←→] drill [s] sort:{s} [d] del [q/^C] quit",
         .{state.sort_mode.label()},
     ) catch "  [q/^C] quit";
     try writeFit(writer, &col, term.cols, keys);
@@ -1034,6 +1221,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
 
     try enterRawMode();
     defer restoreTerminal();
+    input_parser = .{};
 
     // 代替スクリーンに入る。終了時に起動前の画面へ戻すため、ここでは主画面を消さない。
     try std.fs.File.stdout().writeAll(esc.enter_screen);
@@ -1088,16 +1276,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
         switch (key) {
             .quit, .ctrl_c => break,
 
-            .up => {
-                if (state.cursor > 0) {
-                    state.cursor -= 1;
-                }
-            },
-
-            .down => {
-                if (list.len > 0 and state.cursor < list.len - 1) {
-                    state.cursor += 1;
-                }
+            .up, .down, .home, .end, .page_up, .page_down => {
+                const page = contentRowBudget(term.rows, &state, list.len);
+                state.cursor = cursorAfter(state.cursor, list.len, key, page);
             },
 
             .enter => {
@@ -2137,6 +2318,9 @@ test "regression #95: tree bars follow ancestors and the path shows drill-down" 
 }
 
 test "regression #96: a zero-byte read is EOF and quits instead of spinning" {
+    beginStdinTest();
+    defer endStdinTest();
+
     const saved_in = try posix.dup(STDIN_FD);
     var restored_in = false;
     errdefer if (!restored_in) {
@@ -2158,4 +2342,139 @@ test "regression #96: a zero-byte read is EOF and quits instead of spinning" {
 
     try std.testing.expectEqual(Key.quit, key);
     try std.testing.expect(shouldLeaveTui(key, false));
+}
+
+fn expectTaken(parser: *KeyParser, key: Key) !void {
+    try std.testing.expectEqual(key, parser.take() orelse return error.TestUnexpectedResult);
+}
+
+test "regression #97: every byte in a read is a key, and a split ESC sequence stays intact" {
+    var parser = KeyParser{};
+    parser.push("jJkKq");
+    try expectTaken(&parser, .down);
+    try expectTaken(&parser, .down);
+    try expectTaken(&parser, .up);
+    try expectTaken(&parser, .up);
+    try expectTaken(&parser, .quit);
+    try std.testing.expect(parser.take() == null);
+
+    // 矢印の連打が 1 回の read に載っても、先頭だけで捨てない。
+    parser = .{};
+    parser.push("\x1b[A\x1b[B\x1b[C\x1b[D");
+    try expectTaken(&parser, .up);
+    try expectTaken(&parser, .down);
+    try expectTaken(&parser, .right);
+    try expectTaken(&parser, .left);
+
+    // 分割された CSI。途中ではキーにせず、続きが揃ってから矢印にする。
+    parser = .{};
+    parser.push("\x1b");
+    try std.testing.expect(parser.take() == null);
+    parser.push("[");
+    try std.testing.expect(parser.take() == null);
+    parser.push("1;5C");
+    try expectTaken(&parser, .right);
+
+    // application cursor mode（\x1bOA）と、その分割。
+    parser = .{};
+    parser.push("\x1bOA\x1bOB\x1bOC\x1bOD");
+    try expectTaken(&parser, .up);
+    try expectTaken(&parser, .down);
+    try expectTaken(&parser, .right);
+    try expectTaken(&parser, .left);
+    parser = .{};
+    parser.push("\x1bO");
+    try std.testing.expect(parser.take() == null);
+    parser.push("A");
+    try expectTaken(&parser, .up);
+
+    parser = .{};
+    parser.push("\x1b[H\x1b[F\x1b[1~\x1b[4~\x1b[5~\x1b[6~\x1b[7~\x1b[8~\x1bOH\x1bOF");
+    try expectTaken(&parser, .home);
+    try expectTaken(&parser, .end);
+    try expectTaken(&parser, .home);
+    try expectTaken(&parser, .end);
+    try expectTaken(&parser, .page_up);
+    try expectTaken(&parser, .page_down);
+    try expectTaken(&parser, .home);
+    try expectTaken(&parser, .end);
+    try expectTaken(&parser, .home);
+    try expectTaken(&parser, .end);
+    try std.testing.expect(parser.take() == null);
+
+    // 修飾付き PageUp（5;3~）もページ移動。番号の前で切れてもつなぐ。
+    parser = .{};
+    parser.push("\x1b[5;");
+    try std.testing.expect(parser.take() == null);
+    parser.push("3~");
+    try expectTaken(&parser, .page_up);
+
+    // 続きが来ない単独 ESC はキャンセル。すでにバッファにある次の文字は別キー。
+    parser = .{};
+    parser.push("\x1b");
+    try std.testing.expect(parser.take() == null);
+    try std.testing.expectEqual(Key.escape, parser.flushIncomplete());
+    parser = .{};
+    parser.push("\x1bq");
+    try expectTaken(&parser, .escape);
+    try expectTaken(&parser, .quit);
+
+    try std.testing.expectEqual(@as(usize, 0), cursorAfter(4, 10, .home, 3));
+    try std.testing.expectEqual(@as(usize, 9), cursorAfter(4, 10, .end, 3));
+    try std.testing.expectEqual(@as(usize, 1), cursorAfter(4, 10, .page_up, 3));
+    try std.testing.expectEqual(@as(usize, 7), cursorAfter(4, 10, .page_down, 3));
+    try std.testing.expectEqual(@as(usize, 9), cursorAfter(8, 10, .page_down, 3));
+    try std.testing.expectEqual(@as(usize, 0), cursorAfter(0, 0, .end, 3));
+    try std.testing.expectEqual(@as(usize, 3), cursorAfter(4, 10, .up, 0));
+    try std.testing.expectEqual(@as(usize, 5), cursorAfter(4, 10, .down, 0));
+}
+
+test "regression #97: readKey returns each buffered key and finishes a split ESC sequence" {
+    beginStdinTest();
+    defer endStdinTest();
+
+    const saved_in = try posix.dup(STDIN_FD);
+    var restored_in = false;
+    errdefer if (!restored_in) {
+        _ = posix.dup2(saved_in, STDIN_FD) catch {};
+        posix.close(saved_in);
+    };
+
+    const burst = try posix.pipe();
+    defer posix.close(burst[0]);
+    try posix.dup2(burst[0], STDIN_FD);
+    // 4 バイトで切っていた頃は \x1b[A の直後の \x1b が落ち、次の read が OBj になっていた。
+    const burst_bytes = "\x1b[A\x1bOBj";
+    try std.testing.expectEqual(burst_bytes.len, try posix.write(burst[1], burst_bytes));
+    posix.close(burst[1]);
+
+    try std.testing.expectEqual(Key.up, try readKey());
+    try std.testing.expectEqual(Key.down, try readKey());
+    try std.testing.expectEqual(Key.down, try readKey());
+    try std.testing.expectEqual(Key.quit, try readKey());
+
+    const split = try posix.pipe();
+    defer posix.close(split[0]);
+    try posix.dup2(split[0], STDIN_FD);
+    // 先に ESC だけ届いた状態。続きはパイプにあり、待たずに Home になる。
+    input_parser.push("\x1b[");
+    const tail = "H";
+    try std.testing.expectEqual(tail.len, try posix.write(split[1], tail));
+    posix.close(split[1]);
+    try std.testing.expectEqual(Key.home, try readKey());
+    try std.testing.expectEqual(Key.quit, try readKey());
+
+    // 続きが来ずに閉じた単独 ESC はキャンセル。EOF を quit に潰さない。
+    const lone = try posix.pipe();
+    defer posix.close(lone[0]);
+    try posix.dup2(lone[0], STDIN_FD);
+    const esc_only = "\x1b";
+    try std.testing.expectEqual(esc_only.len, try posix.write(lone[1], esc_only));
+    posix.close(lone[1]);
+    try std.testing.expectEqual(Key.escape, try readKey());
+    try std.testing.expectEqual(Key.quit, try readKey());
+
+    try posix.dup2(saved_in, STDIN_FD);
+    posix.close(saved_in);
+    restored_in = true;
 }
