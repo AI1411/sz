@@ -727,132 +727,271 @@ const PREFIX_NONE = "    ";
 const CONNECTOR_MID = "├── ";
 const CONNECTOR_LAST = "└── ";
 
+const TermSize = struct {
+    rows: usize,
+    cols: usize,
+};
+
+const Piece = struct {
+    len: usize,
+    width: usize,
+};
+
+const ellipsis = "…";
+
+/// 東アジア幅が Wide / Fullwidth の文字は 2 桁。箱線や矢印は Ambiguous なので 1 桁。
+fn isWide(cp: u21) bool {
+    if (cp < 0x1100) return false;
+    return cp <= 0x115f or
+        cp == 0x2329 or cp == 0x232a or
+        (cp >= 0x2e80 and cp <= 0xa4cf and cp != 0x303f) or
+        (cp >= 0xac00 and cp <= 0xd7a3) or
+        (cp >= 0xf900 and cp <= 0xfaff) or
+        (cp >= 0xfe10 and cp <= 0xfe19) or
+        (cp >= 0xfe30 and cp <= 0xfe6f) or
+        (cp >= 0xff00 and cp <= 0xff60) or
+        (cp >= 0xffe0 and cp <= 0xffe6) or
+        (cp >= 0x1f300 and cp <= 0x1faff) or
+        (cp >= 0x20000 and cp <= 0x3fffd);
+}
+
+fn nextPiece(text: []const u8, index: usize) Piece {
+    if (index >= text.len) return .{ .len = 0, .width = 0 };
+    if (term_safe.isControl(text[index])) return .{ .len = 1, .width = 1 };
+    const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch {
+        return .{ .len = 1, .width = 1 };
+    };
+    if (seq_len == 1 or index + seq_len > text.len) return .{ .len = 1, .width = 1 };
+    const cp = std.unicode.utf8Decode(text[index..][0..seq_len]) catch {
+        return .{ .len = 1, .width = 1 };
+    };
+    return .{ .len = seq_len, .width = if (isWide(cp)) 2 else 1 };
+}
+
+fn textWidth(text: []const u8) usize {
+    var i: usize = 0;
+    var width: usize = 0;
+    while (i < text.len) {
+        const piece = nextPiece(text, i);
+        if (piece.len == 0) break;
+        width += piece.width;
+        i += piece.len;
+    }
+    return width;
+}
+
+/// CSI を幅 0 として、画面上の桁数を数える。
+fn visibleWidth(text: []const u8) usize {
+    var i: usize = 0;
+    var width: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and (text[i] < 0x40 or text[i] > 0x7E)) i += 1;
+            if (i < text.len) i += 1;
+            continue;
+        }
+        const piece = nextPiece(text, i);
+        if (piece.len == 0) break;
+        width += piece.width;
+        i += piece.len;
+    }
+    return width;
+}
+
+/// `text` を `cols` 桁以内で書く。制御文字は `?` にし、収まらないときは `…` で切る。
+fn writeFit(writer: anytype, col: *usize, cols: usize, text: []const u8) !void {
+    if (cols == 0 or col.* >= cols or text.len == 0) return;
+    const remain = cols - col.*;
+    const width = textWidth(text);
+    if (width <= remain) {
+        try term_safe.write(writer, text);
+        col.* += width;
+        return;
+    }
+
+    const budget = remain - 1;
+    var i: usize = 0;
+    var written: usize = 0;
+    while (i < text.len) {
+        const piece = nextPiece(text, i);
+        if (piece.len == 0 or written + piece.width > budget) break;
+        if (term_safe.isControl(text[i])) {
+            try writer.writeByte('?');
+        } else {
+            try writer.writeAll(text[i..][0..piece.len]);
+        }
+        written += piece.width;
+        i += piece.len;
+    }
+    try writer.writeAll(ellipsis);
+    col.* += written + 1;
+}
+
+fn writeSized(writer: anytype, col: *usize, cols: usize, size_str: []const u8) !void {
+    const width: usize = 7;
+    if (size_str.len < width) {
+        const spaces = "       ";
+        try writeFit(writer, col, cols, spaces[0 .. width - size_str.len]);
+    }
+    try writeFit(writer, col, cols, size_str);
+}
+
+/// 祖先が末尾でない段だけ縦線を引く。末尾の段は空白で縦線を切る。
+fn writeIndent(writer: anytype, col: *usize, cols: usize, list: []const Item, index: usize) !void {
+    var last_flags: [256]bool = undefined;
+    var n: usize = 0;
+    var cursor = list[index].parent_index;
+    while (cursor) |parent| {
+        if (n >= last_flags.len) break;
+        last_flags[n] = list[parent].is_last;
+        n += 1;
+        cursor = list[parent].parent_index;
+    }
+    var depth = n;
+    while (depth > 0) {
+        depth -= 1;
+        const cont = if (last_flags[depth]) PREFIX_NONE else PREFIX_VERT;
+        try writeFit(writer, col, cols, cont);
+    }
+}
+
+/// ヘッダ 4 行、フッタ 2 行、状態行、削除確認 2 行を除いた本文の行数。
+fn contentRowBudget(term_rows: usize, state: *const State, list_len: usize) usize {
+    const header_lines: usize = 4;
+    const footer_lines: usize = 2;
+    var chrome = header_lines + footer_lines;
+    if (state.statusMessage() != null) chrome += 1;
+    if (state.confirm_delete and list_len > 0) chrome += 2;
+    if (term_rows <= chrome) return 0;
+    return term_rows - chrome;
+}
+
 /// 現在の状態を画面に描画する
-fn render(writer: anytype, state: *const State, list: []const Item, term_rows: usize) !void {
+fn render(writer: anytype, state: *const State, list: []const Item, term: TermSize) !void {
     try writer.writeAll(esc.clear_screen ++ esc.cursor_home);
 
-    // ヘッダー: キーバインド表示 (ソートモードを含む)
+    // キー案内は 80 列に収まる長さにする。狭い端末ではさらに切る。
+    var col: usize = 0;
     try writer.writeAll(esc.bold ++ esc.fg_cyan);
-    try writer.writeAll(" sz - interactive mode");
+    try writeFit(writer, &col, term.cols, " sz");
     try writer.writeAll(esc.reset);
-    try writer.print(
-        "  [↑↓] nav  [Enter] expand  [←→] drill  [s] sort:{s}  [d] del  [q/^C] quit\n",
+    var header_buf: [160]u8 = undefined;
+    const keys = std.fmt.bufPrint(
+        &header_buf,
+        "  [↑↓] nav [Enter] expand [←→] drill [s] sort:{s} [d] del [q/^C] quit",
         .{state.sort_mode.label()},
-    );
+    ) catch "  [q/^C] quit";
+    try writeFit(writer, &col, term.cols, keys);
+    try writer.writeByte('\n');
 
-    // パス表示
-    try writer.writeAll(esc.dim);
-    try writer.writeAll(" Path: ");
+    // ドリルダウンした経路を出す。ルート名だけだと今いる場所が分からない。
     const root = state.currentRoot();
-    try term_safe.write(writer, root.nameSlice());
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const current_path = state.buildCurrentPath(&path_buf) catch root.nameSlice();
+    col = 0;
+    try writer.writeAll(esc.dim);
+    try writeFit(writer, &col, term.cols, " Path: ");
+    try writeFit(writer, &col, term.cols, current_path);
     try writer.writeAll(esc.reset);
     try writer.writeByte('\n');
 
-    // ルートサイズ
     var root_size_buf: [16]u8 = undefined;
     const root_size_str = size_fmt.fmt(&root_size_buf, root.total_size);
-    try writer.print("  {s:>7}  ", .{root_size_str});
-    try term_safe.write(writer, root.nameSlice());
+    col = 0;
+    try writeFit(writer, &col, term.cols, "  ");
+    try writeSized(writer, &col, term.cols, root_size_str);
+    try writeFit(writer, &col, term.cols, "  ");
+    try writeFit(writer, &col, term.cols, root.nameSlice());
     try writer.writeByte('\n');
     try writer.writeByte('\n');
 
-    // ヘッダー行を除いたコンテンツ行数
-    const header_lines: usize = 4;
-    const content_rows = if (term_rows > header_lines) term_rows - header_lines else 10;
+    const content_rows = contentRowBudget(term.rows, state, list.len);
+    const offset: usize = if (content_rows == 0 or state.cursor < content_rows)
+        0
+    else
+        state.cursor - content_rows + 1;
 
-    // スクロールオフセット (カーソルが見える範囲に収まるよう調整)
-    const offset: usize = blk: {
-        if (state.cursor < content_rows) break :blk 0;
-        break :blk state.cursor - content_rows + 1;
-    };
-
-    var prefix_buf: [2048]u8 = undefined;
     var row: usize = 0;
     for (list, 0..) |item, idx| {
         if (idx < offset) continue;
         if (row >= content_rows) break;
 
         const is_cursor = (idx == state.cursor);
-
-        // インデント用プレフィックスを構築
-        var prefix_len: usize = 0;
-        var d: u32 = 0;
-        while (d < item.depth) : (d += 1) {
-            const cont = PREFIX_NONE;
-            if (prefix_len + cont.len <= prefix_buf.len) {
-                std.mem.copyForwards(u8, prefix_buf[prefix_len..][0..cont.len], cont);
-                prefix_len += cont.len;
-            }
-        }
-        const prefix = prefix_buf[0..prefix_len];
         const connector = if (item.is_last) CONNECTOR_LAST else CONNECTOR_MID;
-
         var size_buf: [16]u8 = undefined;
         const size_str = size_fmt.fmt(&size_buf, item.entry.total_size);
-
-        // 展開インジケーター
         const has_children = item.entry.children.len > 0;
         const indicator: []const u8 = if (has_children)
             if (item.expanded) "▼ " else "▶ "
         else
             "  ";
 
+        col = 0;
         if (is_cursor) {
             try writer.writeAll(esc.bg_blue ++ esc.fg_white ++ esc.bold);
         }
-
-        try writer.print("  {s}{s}{s}{s:>7}  ", .{
-            prefix,
-            connector,
-            indicator,
-            size_str,
-        });
-        try term_safe.write(writer, item.entry.nameSlice());
-
+        try writeFit(writer, &col, term.cols, "  ");
+        try writeIndent(writer, &col, term.cols, list, idx);
+        try writeFit(writer, &col, term.cols, connector);
+        try writeFit(writer, &col, term.cols, indicator);
+        try writeSized(writer, &col, term.cols, size_str);
+        try writeFit(writer, &col, term.cols, "  ");
+        try writeFit(writer, &col, term.cols, item.entry.nameSlice());
         if (is_cursor) {
             try writer.writeAll(esc.reset);
         }
         try writer.writeByte('\n');
-
         row += 1;
     }
 
-    // フッター
+    var foot_buf: [64]u8 = undefined;
+    const foot = if (state.root_stack.items.len > 1)
+        std.fmt.bufPrint(&foot_buf, "  {d} items  (depth {d})", .{ list.len, state.root_stack.items.len - 1 }) catch "  items"
+    else
+        std.fmt.bufPrint(&foot_buf, "  {d} items", .{list.len}) catch "  items";
+    try writer.writeByte('\n');
+    col = 0;
     try writer.writeAll(esc.dim);
-    try writer.print("\n  {d} items", .{list.len});
-    if (state.root_stack.items.len > 1) {
-        try writer.print("  (depth {d})", .{state.root_stack.items.len - 1});
-    }
+    try writeFit(writer, &col, term.cols, foot);
     try writer.writeAll(esc.reset);
     try writer.writeByte('\n');
 
     if (state.statusMessage()) |msg| {
+        col = 0;
         try writer.writeAll(esc.bold ++ esc.fg_red);
-        try writer.writeAll("  ");
-        try term_safe.write(writer, msg);
-        try writer.writeByte('\n');
+        try writeFit(writer, &col, term.cols, "  ");
+        try writeFit(writer, &col, term.cols, msg);
         try writer.writeAll(esc.reset);
+        try writer.writeByte('\n');
     }
 
-    // 削除確認ダイアログ (オーバーレイ表示)。フルパスとサイズを出して取り違えを防ぐ。
+    // 削除確認。パスが長くても案内ごと 1 行に収める。
     if (state.confirm_delete and list.len > 0) {
-        const item = list[state.cursor];
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = state.buildDeletePath(list, state.cursor, &path_buf) catch item.entry.nameSlice();
-        var size_buf: [16]u8 = undefined;
-        const size_str = size_fmt.fmt(&size_buf, item.entry.total_size);
+        const item = list[@min(state.cursor, list.len - 1)];
+        var delete_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const delete_path = state.buildDeletePath(list, @min(state.cursor, list.len - 1), &delete_path_buf) catch item.entry.nameSlice();
+        var confirm_size_buf: [16]u8 = undefined;
+        const confirm_size = size_fmt.fmt(&confirm_size_buf, item.entry.total_size);
+        var suf_buf: [32]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&suf_buf, " ({s})? [y/N] ", .{confirm_size}) catch " ? [y/N] ";
+        const suffix_width = textWidth(suffix);
+        const path_limit = if (term.cols > suffix_width) term.cols - suffix_width else 0;
+
+        try writer.writeByte('\n');
+        col = 0;
         try writer.writeAll(esc.bold ++ esc.fg_red);
-        try writer.writeAll("\n  Delete ");
-        try term_safe.write(writer, path);
-        try writer.print(" ({s})? [y/N] ", .{size_str});
+        try writeFit(writer, &col, path_limit, "  Delete ");
+        try writeFit(writer, &col, path_limit, delete_path);
+        try writeFit(writer, &col, term.cols, suffix);
         try writer.writeAll(esc.reset);
     }
 }
 
 // ─── ターミナルサイズ取得 ──────────────────────────────────────────────────────
 
-fn getTerminalRows() usize {
-    // TIOCGWINSZ で取得を試みる。失敗時はデフォルト 24 行
+fn getTerminalSize() TermSize {
+    // TIOCGWINSZ で行数と列数を取る。失敗時は 24x80。
     const winsize_t = extern struct {
         ws_row: u16,
         ws_col: u16,
@@ -861,16 +1000,21 @@ fn getTerminalRows() usize {
     };
     var ws: winsize_t = undefined;
     const builtin = @import("builtin");
-    if (comptime builtin.os.tag == .linux) {
+    const ok = if (comptime builtin.os.tag == .linux) blk: {
         // Linux: TIOCGWINSZ = 0x5413、直接 syscall を使用 (libc 不要)
         const ret = std.os.linux.ioctl(STDOUT_FD, 0x5413, @intFromPtr(&ws));
-        if (ret == 0 and ws.ws_row > 0) return ws.ws_row;
-    } else {
+        break :blk ret == 0;
+    } else blk: {
         // macOS/Darwin: TIOCGWINSZ = 0x40087468
         const ret = std.c.ioctl(STDOUT_FD, @as(u32, 0x40087468), &ws);
-        if (ret == 0 and ws.ws_row > 0) return ws.ws_row;
-    }
-    return 24;
+        break :blk ret == 0;
+    };
+    if (!ok or ws.ws_row == 0 or ws.ws_col == 0) return .{ .rows = 24, .cols = 80 };
+    return .{ .rows = ws.ws_row, .cols = ws.ws_col };
+}
+
+fn getTerminalRows() usize {
+    return getTerminalSize().rows;
 }
 
 // ─── メインループ ─────────────────────────────────────────────────────────────
@@ -902,9 +1046,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
     while (true) {
         const list = try state.visibleItems();
 
-        const term_rows = getTerminalRows();
+        const term = getTerminalSize();
         frame_buf.clearRetainingCapacity();
-        try render(frame_buf.writer(allocator), &state, list, term_rows);
+        try render(frame_buf.writer(allocator), &state, list, term);
         try std.fs.File.stdout().writeAll(frame_buf.items);
 
         const key = try readKey();
@@ -1412,11 +1556,58 @@ test "State: buildCurrentPath with drill-down" {
     try std.testing.expectEqualStrings("/base/path/subdir", path1);
 }
 
-fn renderToString(allocator: std.mem.Allocator, state: *const State, list: []const Item) !std.ArrayList(u8) {
+fn renderFrame(
+    allocator: std.mem.Allocator,
+    state: *const State,
+    list: []const Item,
+    rows: usize,
+    cols: usize,
+) !std.ArrayList(u8) {
     var out: std.ArrayList(u8) = .{};
     errdefer out.deinit(allocator);
-    try render(out.writer(allocator), state, list, 24);
+    try render(out.writer(allocator), state, list, .{ .rows = rows, .cols = cols });
     return out;
+}
+
+fn renderToString(allocator: std.mem.Allocator, state: *const State, list: []const Item) !std.ArrayList(u8) {
+    return renderFrame(allocator, state, list, 24, 80);
+}
+
+fn renderedRows(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    var rows: usize = 0;
+    for (text) |byte| {
+        if (byte == '\n') rows += 1;
+    }
+    if (text[text.len - 1] != '\n') rows += 1;
+    return rows;
+}
+
+fn linesFit(text: []const u8, cols: usize) bool {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        if (i == text.len or text[i] == '\n') {
+            if (visibleWidth(text[start..i]) > cols) return false;
+            start = i + 1;
+            if (i == text.len) break;
+        }
+    }
+    return true;
+}
+
+fn lineContaining(text: []const u8, needle: []const u8) ?[]const u8 {
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        if (i == text.len or text[i] == '\n') {
+            const line = text[start..i];
+            if (std.mem.indexOf(u8, line, needle) != null) return line;
+            start = i + 1;
+            if (i == text.len) break;
+        }
+    }
+    return null;
 }
 
 test "deleteItem: missing path stays listed and reports the error" {
@@ -1817,4 +2008,128 @@ test "regression #94: SIGTERM, SIGHUP, and SIGINT restore the terminal" {
         posix.sigaction(sig, null, &got);
         try std.testing.expectEqual(@intFromPtr(&handleShutdown), handlerPtr(got));
     }
+}
+
+test "display width: ascii is 1 column and hiragana is 2" {
+    try std.testing.expectEqual(@as(usize, 1), textWidth("a"));
+    try std.testing.expectEqual(@as(usize, 2), textWidth("あ"));
+    try std.testing.expectEqual(@as(usize, 1), textWidth("?"));
+    try std.testing.expectEqual(@as(usize, 4), textWidth(PREFIX_VERT));
+    try std.testing.expectEqual(@as(usize, 4), textWidth(CONNECTOR_MID));
+    try std.testing.expectEqual(@as(usize, 4), textWidth(CONNECTOR_LAST));
+}
+
+test "regression #95: render stays inside the terminal and truncates long names" {
+    const allocator = std.testing.allocator;
+    const long_name = "n" ** 180;
+    var children: [30]types.DirEntry = undefined;
+    for (&children, 0..) |*child, i| {
+        child.* = makeEntry(if (i == 0) long_name else "dir", 5000 - @as(u64, i), &.{});
+    }
+    var root = makeEntry("root", 0, &children);
+    var state = try State.init(allocator, &root, "/tmp/root");
+    defer state.deinit();
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    try std.testing.expect(list.items.len > 12);
+
+    const rows: usize = 12;
+    const cols: usize = 40;
+    var top = try renderFrame(allocator, &state, list.items, rows, cols);
+    defer top.deinit(allocator);
+    try std.testing.expect(renderedRows(top.items) <= rows);
+    try std.testing.expect(linesFit(top.items, cols));
+    try std.testing.expect(std.mem.indexOf(u8, top.items, long_name) == null);
+    try std.testing.expect(std.mem.indexOf(u8, top.items, ellipsis) != null);
+    try std.testing.expect(std.mem.indexOf(u8, top.items, " items") != null);
+
+    state.cursor = list.items.len - 1;
+    var bottom = try renderFrame(allocator, &state, list.items, rows, cols);
+    defer bottom.deinit(allocator);
+    try std.testing.expect(renderedRows(bottom.items) <= rows);
+    try std.testing.expect(linesFit(bottom.items, cols));
+
+    state.cursor = 0;
+    state.confirm_delete = true;
+    var confirming = try renderFrame(allocator, &state, list.items, rows, cols);
+    defer confirming.deinit(allocator);
+    try std.testing.expect(renderedRows(confirming.items) <= rows);
+    try std.testing.expect(linesFit(confirming.items, cols));
+    try std.testing.expect(std.mem.indexOf(u8, confirming.items, "Delete ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirming.items, "[y/N]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, confirming.items, long_name) == null);
+
+    state.confirm_delete = false;
+    state.setDeleteError(error.FileNotFound, long_name);
+    var status = try renderFrame(allocator, &state, list.items, rows, cols);
+    defer status.deinit(allocator);
+    try std.testing.expect(renderedRows(status.items) <= rows);
+    try std.testing.expect(linesFit(status.items, cols));
+    try std.testing.expect(std.mem.indexOf(u8, status.items, "delete failed (FileNotFound):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status.items, long_name) == null);
+
+    state.confirm_delete = true;
+    var both = try renderFrame(allocator, &state, list.items, rows, cols);
+    defer both.deinit(allocator);
+    try std.testing.expect(renderedRows(both.items) <= rows);
+    try std.testing.expect(linesFit(both.items, cols));
+
+    const wide = "あ" ** 20;
+    var wide_children = [_]types.DirEntry{
+        makeEntry(wide, 10, &.{}),
+    };
+    var wide_root = makeEntry("root", 10, &wide_children);
+    var wide_state = try State.init(allocator, &wide_root, "/tmp/wide");
+    defer wide_state.deinit();
+    var wide_list = try wide_state.buildList();
+    defer wide_list.deinit(allocator);
+    var wide_frame = try renderFrame(allocator, &wide_state, wide_list.items, 24, 20);
+    defer wide_frame.deinit(allocator);
+    try std.testing.expect(renderedRows(wide_frame.items) <= 24);
+    try std.testing.expect(linesFit(wide_frame.items, 20));
+    try std.testing.expect(std.mem.indexOf(u8, wide_frame.items, wide) == null);
+    const wide_line = lineContaining(wide_frame.items, "あ") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(visibleWidth(wide_line) <= 20);
+}
+
+test "regression #95: tree bars follow ancestors and the path shows drill-down" {
+    const allocator = std.testing.allocator;
+    var a_children = [_]types.DirEntry{
+        makeEntry("a-leaf", 10, &.{}),
+    };
+    var b_children = [_]types.DirEntry{
+        makeEntry("b-leaf", 5, &.{}),
+    };
+    var root_children = [_]types.DirEntry{
+        makeEntry("a", 50, &a_children),
+        makeEntry("b", 20, &b_children),
+    };
+    var root = makeEntry("demo", 70, &root_children);
+    var state = try State.init(allocator, &root, "/demo");
+    defer state.deinit();
+    try state.expanded.put(@intFromPtr(&root_children[0]), {});
+    try state.expanded.put(@intFromPtr(&root_children[1]), {});
+
+    var list = try state.buildList();
+    defer list.deinit(allocator);
+    var rendered = try renderFrame(allocator, &state, list.items, 24, 80);
+    defer rendered.deinit(allocator);
+    try std.testing.expect(renderedRows(rendered.items) <= 24);
+    try std.testing.expect(linesFit(rendered.items, 80));
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "[q/^C] quit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.items, "Path: /demo") != null);
+
+    const a_line = lineContaining(rendered.items, "a-leaf") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, a_line, "│") != null);
+    const b_line = lineContaining(rendered.items, "b-leaf") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, b_line, "│") == null);
+
+    try state.root_stack.append(allocator, &root_children[0]);
+    var drilled = try state.buildList();
+    defer drilled.deinit(allocator);
+    var drilled_frame = try renderFrame(allocator, &state, drilled.items, 24, 80);
+    defer drilled_frame.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, drilled_frame.items, "Path: /demo/a") != null);
+    try std.testing.expect(linesFit(drilled_frame.items, 80));
 }
