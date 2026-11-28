@@ -15,6 +15,14 @@ const json_export = @import("json_export");
 const csv_export = @import("csv_export");
 const snapshot = @import("snapshot");
 
+/// TUI が raw モードのまま落ちると端末が壊れる。先に戻してから通常の panic 表示へ進む。
+pub const panic = std.debug.FullPanic(panicRestoreTerminal);
+
+fn panicRestoreTerminal(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    tui.restoreTerminal();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
 const version_str = "0.1.2";
 
 const help_text =
