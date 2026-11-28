@@ -59,6 +59,8 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    /// ハードリンクを (dev, ino) で 1 回だけサイズ計上する共有集合。
+    hardlinks: *HardlinkSet,
     /// 権限エラー発生ディレクトリ数 (atomic: 複数スレッドから加算)
     perm_errors: std.atomic.Value(u32) = .{ .raw = 0 },
 };
@@ -102,10 +104,74 @@ fn getStatMtime(stat: posix.Stat) i64 {
     return 0;
 }
 
-/// posix.fstatat でファイルのディスク使用量 (st_blocks × 512) を取得する。
-fn getDiskSize(dir: std.fs.Dir, name: []const u8) !u64 {
-    const os_stat = try posix.fstatat(dir.fd, name, posix.AT.SYMLINK_NOFOLLOW);
-    return if (os_stat.blocks > 0) @as(u64, @intCast(os_stat.blocks)) * 512 else 0;
+/// dev_t は macOS で符号付き (i32)、Linux で符号なし (u64) のため、
+/// 符号付きは i64 へ符号拡張してからビットを保ち、符号なしはそのまま u64 にする。
+fn devToU64(dev: posix.dev_t) u64 {
+    return switch (@typeInfo(posix.dev_t)) {
+        .int => |info| switch (info.signedness) {
+            .signed => @bitCast(@as(i64, dev)),
+            .unsigned => @as(u64, dev),
+        },
+        else => @compileError("posix.dev_t is not an integer"),
+    };
+}
+
+const InodeKey = u128;
+
+fn inodeKey(dev: posix.dev_t, ino: posix.ino_t) InodeKey {
+    const dev64: u64 = devToU64(dev);
+    const ino64: u64 = @intCast(ino);
+    return (@as(u128, dev64) << 64) | @as(u128, ino64);
+}
+
+fn unsignedStatInt(value: anytype) u64 {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .int => |info| switch (info.signedness) {
+            .signed => if (value > 0) @intCast(value) else 0,
+            .unsigned => @intCast(value),
+        },
+        else => @compileError("stat field is not an integer"),
+    };
+}
+
+/// du と同じく、nlink > 1 の inode はスキャン全体でサイズを 1 回だけ計上する。
+/// --apparent でも同じ。nlink <= 1（通常ファイルやシンボリックリンク先）は毎回計上する。
+pub const HardlinkSet = struct {
+    mutex: std.Thread.Mutex = .{},
+    seen: std.AutoHashMap(InodeKey, void),
+
+    pub fn init(allocator: std.mem.Allocator) HardlinkSet {
+        return .{ .seen = std.AutoHashMap(InodeKey, void).init(allocator) };
+    }
+
+    pub fn deinit(self: *HardlinkSet) void {
+        self.seen.deinit();
+    }
+
+    /// true ならこのエントリのサイズを加算してよい。
+    pub fn claimSize(self: *HardlinkSet, dev: posix.dev_t, ino: posix.ino_t, nlink: u64) bool {
+        if (nlink <= 1) return true;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const gop = self.seen.getOrPut(inodeKey(dev, ino)) catch return true;
+        return !gop.found_existing;
+    }
+};
+
+fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []const u8, follow: bool) void {
+    const flags: u32 = if (follow) 0 else posix.AT.SYMLINK_NOFOLLOW;
+    const os_stat = posix.fstatat(dir.fd, name, flags) catch return;
+    if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
+        const size: u64 = if (ctx.apparent)
+            unsignedStatInt(os_stat.size)
+        else if (os_stat.blocks > 0)
+            @as(u64, @intCast(os_stat.blocks)) * 512
+        else
+            0;
+        node.addSize(size);
+    }
+    node.addFile();
 }
 
 /// ワーカースレッドのエントリポイント。
@@ -163,14 +229,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
         switch (kind) {
             .file => {
                 if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
-                if (ctx.apparent) {
-                    const st = dir.statFile(entry.name) catch continue;
-                    node.addSize(st.size);
-                } else {
-                    const sz = getDiskSize(dir, entry.name) catch 0;
-                    node.addSize(sz);
-                }
-                node.addFile();
+                accountFile(ctx, dir, node, entry.name, false);
             },
             .sym_link => {
                 if (!ctx.follow_symlinks) continue;
@@ -178,13 +237,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                 switch (st.kind) {
                     .file => {
                         if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
-                        if (ctx.apparent) {
-                            node.addSize(st.size);
-                        } else {
-                            const sz = getDiskSize(dir, entry.name) catch 0;
-                            node.addSize(sz);
-                        }
-                        node.addFile();
+                        accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {
                         // シンボリックリンクのディレクトリ追跡 (ループ検出は parallel.zig 側で)
@@ -258,6 +311,8 @@ test "worker: only_patterns skips other files and ignores extension case" {
 
     const root_stat = try posix.fstat(tmp.dir.fd);
     const only = [_][]const u8{"*.log"};
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
@@ -266,6 +321,7 @@ test "worker: only_patterns skips other files and ignores extension case" {
         .cross_mount = false,
         .apparent = true,
         .only_patterns = &only,
+        .hardlinks = &hardlinks,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
@@ -304,6 +360,8 @@ test "worker: file sizes are accumulated atomically" {
     var root_node = ScanNode{ .name = ".", .path = dir_path_copy };
 
     const root_stat = try posix.fstat(tmp.dir.fd);
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
@@ -311,6 +369,7 @@ test "worker: file sizes are accumulated atomically" {
         .follow_symlinks = false,
         .cross_mount = false,
         .apparent = true, // 正確なバイト数をテストするため apparent size を使用
+        .hardlinks = &hardlinks,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
@@ -342,12 +401,15 @@ test "worker: subdirs are enqueued" {
     var root_node = ScanNode{ .name = ".", .path = dir_path_copy };
 
     const root_stat = try posix.fstat(tmp.dir.fd);
+    var hardlinks = HardlinkSet.init(allocator);
+    defer hardlinks.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
         .root_dev = root_stat.dev,
         .follow_symlinks = false,
         .cross_mount = false,
+        .hardlinks = &hardlinks,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });

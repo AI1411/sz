@@ -133,6 +133,10 @@ pub fn scan(
     defer q.deinit();
     try q.enqueue(.{ .path = root_path, .context = root_node });
 
+    // ハードリンクはワーカー間で 1 つの集合を共有し、inode ごとにサイズを 1 回だけ足す。
+    var hardlinks = worker_mod.HardlinkSet.init(shared_allocator);
+    defer hardlinks.deinit();
+
     // ワーカーコンテキスト
     var ctx = worker_mod.WorkerContext{
         .queue = &q,
@@ -142,6 +146,7 @@ pub fn scan(
         .cross_mount = options.cross_mount,
         .apparent = options.apparent,
         .only_patterns = options.only_patterns,
+        .hardlinks = &hardlinks,
     };
 
     // ワーカー数を決定: --jobs 指定があればその値、なければ CPU コア数（最低1スレッド）
@@ -399,4 +404,67 @@ test "scan: many dirs with shared arena and multiple workers does not corrupt me
     for (result.root.children) |child| {
         try std.testing.expectEqual(@as(usize, fanout), child.children.len);
     }
+}
+
+fn diskUsage(stat: posix.Stat) u64 {
+    return if (stat.blocks > 0) @as(u64, @intCast(stat.blocks)) * 512 else 0;
+}
+
+// Issue #76: 同じ inode のハードリンクは du と同様に 1 回だけサイズへ足す。
+test "scan: hard links are counted once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const payload_len: usize = 4096;
+    {
+        const f = try tmp.dir.createFile("big", .{});
+        defer f.close();
+        try f.writeAll("x" ** payload_len);
+    }
+    try posix.linkat(tmp.dir.fd, "big", tmp.dir.fd, "big_hl", 0);
+
+    {
+        const f = try tmp.dir.createFile("solo", .{});
+        defer f.close();
+        try f.writeAll("y" ** 100);
+    }
+
+    try tmp.dir.makeDir("dir_a");
+    try tmp.dir.makeDir("dir_b");
+    {
+        var dir_a = try tmp.dir.openDir("dir_a", .{});
+        defer dir_a.close();
+        const f = try dir_a.createFile("linked", .{});
+        defer f.close();
+        try f.writeAll("z" ** 2048);
+    }
+    {
+        var dir_a = try tmp.dir.openDir("dir_a", .{});
+        defer dir_a.close();
+        var dir_b = try tmp.dir.openDir("dir_b", .{});
+        defer dir_b.close();
+        try posix.linkat(dir_a.fd, "linked", dir_b.fd, "linked_hl", 0);
+    }
+
+    const big_stat = try posix.fstatat(tmp.dir.fd, "big", posix.AT.SYMLINK_NOFOLLOW);
+    const solo_stat = try posix.fstatat(tmp.dir.fd, "solo", posix.AT.SYMLINK_NOFOLLOW);
+    var dir_a = try tmp.dir.openDir("dir_a", .{});
+    defer dir_a.close();
+    const linked_stat = try posix.fstatat(dir_a.fd, "linked", posix.AT.SYMLINK_NOFOLLOW);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmp.dir.realpath(".", &path_buf);
+
+    const apparent = try scan(arena.allocator(), path, .{ .apparent = true, .jobs = 4 });
+    // big 4096 + solo 100 + linked 2048。各ハードリンクの 2 本目は足さない。
+    try std.testing.expectEqual(@as(u64, 4096 + 100 + 2048), apparent.root.total_size);
+    // 名前は 5 つ残る (big, big_hl, solo, linked, linked_hl)。
+    try std.testing.expectEqual(@as(u32, 5), apparent.root.file_count);
+
+    const usage = try scan(arena.allocator(), path, .{ .apparent = false, .jobs = 4 });
+    const once = diskUsage(big_stat) + diskUsage(solo_stat) + diskUsage(linked_stat);
+    try std.testing.expectEqual(once, usage.root.total_size);
 }
