@@ -258,7 +258,7 @@ pub fn main() !void {
     if (parsed.csv) {
         var out: std.ArrayList(u8) = .{};
         defer out.deinit(allocator);
-        try csv_export.render(out.writer(allocator), &filtered_root, .{
+        try csv_export.render(out.writer(allocator), allocator, &filtered_root, .{
             .root_path = parsed.path,
         });
         try std.fs.File.stdout().writeAll(out.items);
