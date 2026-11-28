@@ -149,7 +149,7 @@ pub fn render(
         var size_buf: [16]u8 = undefined;
         const size_str = size_fmt.fmt(&size_buf, entry.size);
         try writer.writeAll("  ");
-        try ansi.writePadded(writer, size_str, 7, ansi.size_color, opts.color);
+        try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
         try writer.writeAll("  ");
         try writePath(writer, entry.parts, opts.color);
         try writer.writeByte('\n');
@@ -440,4 +440,28 @@ test "flat render: live bytes stay bounded by the displayed count" {
     // 全件のパスを確保すると、この本数では 1KB を超える。
     try std.testing.expect(budget.peak <= 1024);
     try std.testing.expectEqual(@as(usize, 0), budget.current);
+}
+
+test "flat render: size column aligns 100.0 MB with 1023.9 KB" {
+    var children = [_]types.DirEntry{
+        makeEntry("wide", 100 * 1024 * 1024, &.{}),
+        makeEntry("nine", 1_048_474, &.{}),
+    };
+    const root = makeEntry(".", children[0].total_size + children[1].total_size, &children);
+
+    var buf: [1024]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), std.testing.allocator, &root, .{ .top = 10, .color = false }, 0);
+    const out = fbs.getWritten();
+    try std.testing.expectEqual(try lineColumn(out, "./wide/"), try lineColumn(out, "./nine/"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "100.0 MB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "1023.9 KB") != null);
+}
+
+fn lineColumn(out: []const u8, needle: []const u8) !usize {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, needle)) |at| return at;
+    }
+    return error.TestUnexpectedResult;
 }

@@ -166,6 +166,28 @@ test "render: child entry row is correct" {
     try std.testing.expect(std.mem.indexOf(u8, csv, "510656512") != null);
 }
 
+test "render: nested percentage is the share of the root" {
+    const grand = testEntry("lib", 100, 2, 0, &.{});
+    var grand_children = [_]types.DirEntry{grand};
+    const child = testEntry("src", 400, 3, 1, &grand_children);
+    var children = [_]types.DirEntry{child};
+    const root = testEntry("root", 1000, 4, 2, &children);
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, .{});
+
+    const expected =
+        \\path,size_bytes,files,dirs,percentage
+        \\./src,400,3,1,40.0
+        \\./src/lib,100,2,0,10.0
+        \\
+    ;
+    // 親比なら lib は 25.0。JSON と同じくルート比にする。
+    try std.testing.expectEqualStrings(expected, buf.items);
+}
+
 test "render: percentage is computed" {
     const root_name = "root";
     const child_name = "big";
