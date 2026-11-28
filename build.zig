@@ -329,6 +329,17 @@ pub fn build(b: *std.Build) void {
     const filter_age_tests = b.addTest(.{ .root_module = filter_age_test_mod });
     const run_filter_age_tests = b.addRunArtifact(filter_age_tests);
 
+    // filter/tree.zig テスト
+    const filter_tree_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/filter/tree.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    filter_tree_test_mod.addImport("types", types_mod);
+    filter_tree_test_mod.addImport("pattern", pattern_mod);
+    const filter_tree_tests = b.addTest(.{ .root_module = filter_tree_test_mod });
+    const run_filter_tree_tests = b.addRunArtifact(filter_tree_tests);
+
     // tests/filter_test.zig 統合テスト
     const filter_pattern_mod = b.createModule(.{
         .root_source_file = b.path("src/filter/pattern.zig"),
@@ -444,6 +455,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_filter_size_tests.step);
     test_step.dependOn(&run_filter_preset_tests.step);
     test_step.dependOn(&run_filter_age_tests.step);
+    test_step.dependOn(&run_filter_tree_tests.step);
     test_step.dependOn(&run_filter_integration_tests.step);
     test_step.dependOn(&run_export_json_tests.step);
     test_step.dependOn(&run_export_csv_tests.step);

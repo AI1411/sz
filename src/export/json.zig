@@ -251,14 +251,22 @@ test "render: empty root produces valid JSON" {
         .scan_time_ms = 5,
     });
 
-    const json = buf.items;
-    // 最低限の JSON フィールドが存在することを確認
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"root\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"total_size\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"total_files\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"total_dirs\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"scan_time_ms\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"entries\"") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJsonString(obj.get("root") orelse return error.TestUnexpectedResult, "/tmp/test");
+    try expectJsonInt(obj.get("total_size") orelse return error.TestUnexpectedResult, 0);
+    try expectJsonInt(obj.get("total_files") orelse return error.TestUnexpectedResult, 0);
+    try expectJsonInt(obj.get("total_dirs") orelse return error.TestUnexpectedResult, 0);
+    try expectJsonInt(obj.get("scan_time_ms") orelse return error.TestUnexpectedResult, 5);
+    const entries = switch (obj.get("entries") orelse return error.TestUnexpectedResult) {
+        .array => |a| a,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
 test "render: child entry appears in JSON output" {
@@ -292,11 +300,30 @@ test "render: child entry appears in JSON output" {
         .scan_time_ms = 42,
     });
 
-    const json = buf.items;
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"node_modules\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"files\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"dirs\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"percentage\"") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJsonString(obj.get("root") orelse return error.TestUnexpectedResult, "/home/user");
+    try expectJsonInt(obj.get("total_size") orelse return error.TestUnexpectedResult, 1024 * 1024 * 1024);
+    try expectJsonInt(obj.get("scan_time_ms") orelse return error.TestUnexpectedResult, 42);
+    const entries = switch (obj.get("entries") orelse return error.TestUnexpectedResult) {
+        .array => |a| a,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+    const child_obj = switch (entries.items[0]) {
+        .object => |o| o,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJsonString(child_obj.get("name") orelse return error.TestUnexpectedResult, "node_modules");
+    try expectJsonString(child_obj.get("path") orelse return error.TestUnexpectedResult, "node_modules");
+    try expectJsonInt(child_obj.get("size") orelse return error.TestUnexpectedResult, 512 * 1024 * 1024);
+    try expectJsonInt(child_obj.get("files") orelse return error.TestUnexpectedResult, 1000);
+    try expectJsonInt(child_obj.get("dirs") orelse return error.TestUnexpectedResult, 50);
+    try expectPercentage(child_obj.get("percentage") orelse return error.TestUnexpectedResult, 50.0);
 }
 
 fn testDir(name: []const u8, size: u64) types.DirEntry {
@@ -309,6 +336,13 @@ fn testDir(name: []const u8, size: u64) types.DirEntry {
         .children = &.{},
         .depth = 1,
     };
+}
+
+fn expectJsonInt(value: std.json.Value, expected: i64) !void {
+    switch (value) {
+        .integer => |n| try std.testing.expectEqual(expected, n),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 fn expectJsonString(value: std.json.Value, expected: []const u8) !void {
