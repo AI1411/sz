@@ -27,6 +27,9 @@ pub const ScanNode = struct {
     parent: ?*ScanNode = null,
     /// ディレクトリの最終更新時刻 (Unix エポック秒)
     mtime: i64 = 0,
+    /// ディレクトリへのシンボリックリンクとして到達したノード。
+    /// 開くときはリンク先を辿る（no_follow だと最後の要素がリンクのため開けない）。
+    via_symlink: bool = false,
 
     pub fn addSize(self: *ScanNode, size: u64) void {
         _ = self.total_size.fetchAdd(size, .monotonic);
@@ -61,6 +64,8 @@ pub const WorkerContext = struct {
     only_patterns: []const []const u8 = &.{},
     /// ハードリンクを (dev, ino) で 1 回だけサイズ計上する共有集合。
     hardlinks: *HardlinkSet,
+    /// 辿ったディレクトリシンボリックリンクの (dev, ino)。ループ検出に使う。
+    visited: *VisitedSet,
     /// 権限エラー発生ディレクトリ数 (atomic: 複数スレッドから加算)
     perm_errors: std.atomic.Value(u32) = .{ .raw = 0 },
 };
@@ -159,6 +164,31 @@ pub const HardlinkSet = struct {
     }
 };
 
+/// ディレクトリシンボリックリンクのループ検出。
+/// ルートと、リンクを辿って開いたディレクトリの (dev, ino) を記録する。
+/// 実ディレクトリ（リンク経由でないもの）は入れない。同じ実体へのリンクは内容を集計し、
+/// 一度辿った inode へ戻るリンクだけを打ち切る。
+pub const VisitedSet = struct {
+    mutex: std.Thread.Mutex = .{},
+    seen: std.AutoHashMap(InodeKey, void),
+
+    pub fn init(allocator: std.mem.Allocator) VisitedSet {
+        return .{ .seen = std.AutoHashMap(InodeKey, void).init(allocator) };
+    }
+
+    pub fn deinit(self: *VisitedSet) void {
+        self.seen.deinit();
+    }
+
+    /// true なら未訪問なので登録した。false なら既に辿っている。
+    pub fn claim(self: *VisitedSet, dev: posix.dev_t, ino: posix.ino_t) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const gop = try self.seen.getOrPut(inodeKey(dev, ino));
+        return !gop.found_existing;
+    }
+};
+
 fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []const u8, follow: bool) void {
     const flags: u32 = if (follow) 0 else posix.AT.SYMLINK_NOFOLLOW;
     const os_stat = posix.fstatat(dir.fd, name, flags) catch return;
@@ -188,7 +218,8 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
 
     var dir = std.fs.openDirAbsolute(item.path, .{
         .iterate = true,
-        .no_follow = true,
+        // リンク由来のパスは末尾がシンボリックリンクなので、辿らないと開けない。
+        .no_follow = !node.via_symlink,
     }) catch |err| switch (err) {
         error.AccessDenied => {
             var warn_buf: [512]u8 = undefined;
@@ -240,7 +271,21 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                         accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {
-                        // シンボリックリンクのディレクトリ追跡 (ループ検出は parallel.zig 側で)
+                        // リンク先の (dev, ino)。flags=0 はシンボリックリンクを辿る。
+                        const target = posix.fstatat(dir.fd, entry.name, 0) catch continue;
+                        if (!ctx.cross_mount and target.dev != ctx.root_dev) continue;
+                        const first_visit = ctx.visited.claim(target.dev, target.ino) catch continue;
+                        if (!first_visit) {
+                            var warn_buf: [512]u8 = undefined;
+                            const warn_msg = std.fmt.bufPrint(
+                                &warn_buf,
+                                "sz: warning: symbolic link loop detected at '{s}'\n",
+                                .{entry.name},
+                            ) catch "sz: warning: symlink loop detected\n";
+                            std.fs.File.stderr().writeAll(warn_msg) catch {};
+                            continue;
+                        }
+
                         const child_name = try ctx.allocator.dupe(u8, entry.name);
                         const child_path = try std.fs.path.join(ctx.allocator, &.{ item.path, entry.name });
                         const child_node = try ctx.allocator.create(ScanNode);
@@ -248,6 +293,7 @@ fn processDir(ctx: *WorkerContext, item: queue_mod.WorkItem) !void {
                             .name = child_name,
                             .path = child_path,
                             .parent = node,
+                            .via_symlink = true,
                         };
                         try node.addChild(ctx.allocator, child_node);
                         node.addDir();
@@ -313,6 +359,8 @@ test "worker: only_patterns skips other files and ignores extension case" {
     const only = [_][]const u8{"*.log"};
     var hardlinks = HardlinkSet.init(allocator);
     defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
@@ -322,6 +370,7 @@ test "worker: only_patterns skips other files and ignores extension case" {
         .apparent = true,
         .only_patterns = &only,
         .hardlinks = &hardlinks,
+        .visited = &visited,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
@@ -362,6 +411,8 @@ test "worker: file sizes are accumulated atomically" {
     const root_stat = try posix.fstat(tmp.dir.fd);
     var hardlinks = HardlinkSet.init(allocator);
     defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
@@ -370,6 +421,7 @@ test "worker: file sizes are accumulated atomically" {
         .cross_mount = false,
         .apparent = true, // 正確なバイト数をテストするため apparent size を使用
         .hardlinks = &hardlinks,
+        .visited = &visited,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
@@ -403,6 +455,8 @@ test "worker: subdirs are enqueued" {
     const root_stat = try posix.fstat(tmp.dir.fd);
     var hardlinks = HardlinkSet.init(allocator);
     defer hardlinks.deinit();
+    var visited = VisitedSet.init(allocator);
+    defer visited.deinit();
     var ctx = WorkerContext{
         .queue = &q,
         .allocator = allocator,
@@ -410,6 +464,7 @@ test "worker: subdirs are enqueued" {
         .follow_symlinks = false,
         .cross_mount = false,
         .hardlinks = &hardlinks,
+        .visited = &visited,
     };
 
     try q.enqueue(.{ .path = dir_path_copy, .context = &root_node });
