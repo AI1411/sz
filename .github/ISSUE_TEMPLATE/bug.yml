@@ -13,7 +13,7 @@ body:
     attributes:
       label: 現象
       description: どのような問題が発生していますか？
-      placeholder: 例）査定申請フォームで金額を入力すると、エラーメッセージが表示される
+      placeholder: 例）`sz --flat` でディレクトリのサイズがツリー表示と一致しない
     validations:
       required: true
 
@@ -23,10 +23,10 @@ body:
       label: 再現手順
       description: 問題を再現するための手順を記載してください
       placeholder: |
-        1. 査定申請ページにアクセス
-        2. 被害額フィールドに「1000000」と入力
-        3. 送信ボタンをクリック
-        4. エラーが表示される
+        1. `sz -i ~/projects` を実行する
+        2. 下矢印でディレクトリを選ぶ
+        3. `d` を押す
+        4. 確認の前に項目が消える
     validations:
       required: true
 
@@ -35,7 +35,7 @@ body:
     attributes:
       label: 期待される動作
       description: 本来どのように動作すべきですか？
-      placeholder: 例）正常に査定申請が作成され、一覧ページに遷移する
+      placeholder: 例）確認ダイアログのあと、選んだ項目だけが消える
     validations:
       required: true
 
@@ -44,7 +44,7 @@ body:
     attributes:
       label: 実際の動作
       description: 実際にはどのように動作しましたか？
-      placeholder: 例）「金額の形式が不正です」というエラーメッセージが表示され、申請が作成されない
+      placeholder: 例）確認ダイアログが出ず、終了コードは 0 のまま
     validations:
       required: true
 
@@ -54,10 +54,14 @@ body:
       label: 影響範囲
       description: どのコンポーネントに関連していますか？
       options:
-        - フロントエンド
-        - バックエンド
-        - データベース
-        - インフラ
+        - スキャナ
+        - ツリー / フラット表示
+        - TUI
+        - フィルタ
+        - JSON / CSV / スナップショット
+        - CLI
+        - ビルド / 配布
+        - ドキュメント
         - 不明
     validations:
       required: true
@@ -81,9 +85,9 @@ body:
       label: 環境情報
       description: 問題が発生した環境を記載してください
       placeholder: |
-        - ブラウザ: Chrome 120
-        - OS: macOS 14.0
-        - 環境: 開発環境/ステージング/本番
+        - OS: macOS 15 / Ubuntu 24.04
+        - Zig: 0.15.2
+        - sz: `sz --version` の出力
     validations:
       required: false
 

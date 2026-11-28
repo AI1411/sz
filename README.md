@@ -211,13 +211,15 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | OS | macOS 15 (Sequoia) |
 | ビルド | `zig build -Doptimize=ReleaseFast` |
 | 計測ツール | [hyperfine](https://github.com/sharkdp/hyperfine) (warmup 2回, 5回計測) |
+| 指標 | 平均の実時間（wall clock）。CPU 時間は計測していない |
+| ワーカー数 | 記録当時の既定は CPU コア数。この 16 コアでは `-j` なしで 16 スレッド |
 
-> **Note**: 計測は macOS。Linux でも配布バイナリは同じ並列スキャナでディレクトリを列挙する。
+> **Note**: 表は macOS 上の実時間で、CPU 時間は含まない。記録後に既定ワーカーを min(CPU コア数, 8) へ変えた。同じ 16 コアでは 8 スレッドになり、16 スレッドは 8 スレッドより CPU 時間も実時間も長い。表はその後取り直していない。Linux でもスキャナは同じだが、配布バイナリは macOS のみ。
 
 ### 10 万ファイル (100,000 files)
 
-| ツール | 平均時間 | sz との比 |
-|--------|---------|----------|
+| ツール | 平均実時間 | sz との比 |
+|--------|-----------|----------|
 | **sz** | **82.6 ms** | **1.00x** |
 | du | 111.6 ms | 1.35x 遅い |
 | gdu | 111.8 ms | 1.35x 遅い |
@@ -240,12 +242,14 @@ $ sz --flat -t 5 ~/projects/myapp/src
 
 ## プラットフォームサポート
 
-| プラットフォーム | サポート | ビルド確認 |
-|-----------------|---------|-----------|
-| macOS Apple Silicon (arm64) | ✅ P1 | ✅ 動作確認済み |
-| macOS Intel (x86_64) | ✅ P2 | ✅ クロスコンパイル確認済み |
-| Linux x86_64 | ✅ P1 | ✅ クロスコンパイル確認済み |
-| Linux aarch64 (ARM/Raspberry Pi) | ✅ P1 | ✅ クロスコンパイル確認済み |
+| プラットフォーム | 配布 | 確認 |
+|-----------------|------|------|
+| macOS Apple Silicon (arm64) | Homebrew と `sz-macos-arm64` | CI（macos-15）でテスト。リリースジョブでビルド |
+| macOS Intel (x86_64) | Homebrew と `sz-macos-x86_64` | リリースジョブが macos-15 上でクロスコンパイル |
+| Linux x86_64 | なし。ソースから `zig build` | CI（ubuntu-latest）で `zig build test` |
+| Linux aarch64 | なし | リリースと CI の対象外 |
+
+Homebrew formula は macOS のみ。リリースに載るバイナリも macOS の 2 つだけ。
 
 ### バイナリサイズ
 
@@ -255,7 +259,7 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | `ReleaseSmall` | 217 KB | 153 KB |
 | `ReleaseSmall` + strip | 180 KB | - |
 
-すべてのビルドで静的リンク・外部依存ゼロ・500 KB 以下を達成。
+macOS のバイナリは libSystem を動的リンクする。それ以外のライブラリはリンクしない。Linux でソースからビルドしたバイナリは静的リンクで、外部の libc には依存しない。表のサイズはいずれも 500 KB 以下。Linux 列は配布物ではなく、ソースビルドのサイズ例。
 
 ## ライセンス
 
