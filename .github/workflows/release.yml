@@ -11,12 +11,90 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux
+          # macos-26 イメージの SDK では Zig 0.15 が libSystem をリンクできないため固定
+          - os: macos-15
+            name: macos
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            *[!0-9A-Za-z._+-]*)
+              echo "release tag contains unsupported characters: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "release tag must look like vX.Y.Z: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
+            exit 1
+          fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
+            exit 1
+          fi
+          echo "verified ${tag} at ${head_commit}"
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.15.2"
+
+      - name: Check formatting
+        run: zig fmt --check build.zig src tests
+
+      - name: Build
+        run: zig build
+
+      - name: Test
+        run: zig build test
+
   build:
     name: Build ${{ matrix.target }}
+    needs: test
     runs-on: ${{ matrix.os }}
+    permissions:
+      actions: write
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
     strategy:
       matrix:
         include:
@@ -29,10 +107,51 @@ jobs:
             artifact: sz-macos-x86_64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            *[!0-9A-Za-z._+-]*)
+              echo "release tag contains unsupported characters: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "release tag must look like vX.Y.Z: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
+            exit 1
+          fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
+            exit 1
+          fi
+          echo "verified ${tag} at ${head_commit}"
 
       - name: Install Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: "0.15.2"
 
@@ -49,8 +168,13 @@ jobs:
           tar czf ${{ matrix.artifact }}.tar.gz sz
           shasum -a 256 ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: zig-out/bin/${{ matrix.artifact }}.tar.gz
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -61,17 +185,163 @@ jobs:
     name: Create Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: true
+
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            *[!0-9A-Za-z._+-]*)
+              echo "release tag contains unsupported characters: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "release tag must look like vX.Y.Z: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          git fetch --force origin "refs/tags/${tag}:refs/tags/${tag}"
+          tag_commit="$(git rev-parse "refs/tags/${tag}^{}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [ "$tag_commit" != "$head_commit" ]; then
+            echo "checkout ${head_commit} does not match ${tag} (${tag_commit})" >&2
+            exit 1
+          fi
+          zon_version="$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)"
+          zon_lines="$(printf '%s\n' "$zon_version" | wc -l | tr -d ' ')"
+          if [ -z "$zon_version" ] || [ "$zon_lines" -ne 1 ]; then
+            echo "build.zig.zon must contain exactly one .version" >&2
+            exit 1
+          fi
+          if [ "$zon_version" != "${tag#v}" ]; then
+            echo "tag ${tag} does not match build.zig.zon version ${zon_version}" >&2
+            exit 1
+          fi
+          echo "verified ${tag} at ${head_commit}"
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
 
+      - name: Verify checksums and update Homebrew formula
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          case "$tag" in
+            *[!0-9A-Za-z._+-]*)
+              echo "release tag contains unsupported characters: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "release tag must look like vX.Y.Z: ${tag}" >&2
+              exit 1
+              ;;
+          esac
+          version="${tag#v}"
+
+          for name in sz-macos-arm64 sz-macos-x86_64; do
+            archive="artifacts/${name}.tar.gz"
+            checksum="${archive}.sha256"
+            if [ ! -f "$archive" ] || [ ! -f "$checksum" ]; then
+              echo "missing artifact ${name}" >&2
+              exit 1
+            fi
+            expected="$(awk 'NR==1 { print $1 }' "$checksum")"
+            actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+            if [ "$expected" != "$actual" ]; then
+              echo "checksum mismatch for ${name}" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$actual" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "checksum for ${name} is not 64 hex chars" >&2
+              exit 1
+            fi
+            if [ "$name" = "sz-macos-arm64" ]; then
+              arm_sha="$actual"
+            else
+              intel_sha="$actual"
+            fi
+          done
+          (
+            cd artifacts
+            sha256sum -c sz-macos-arm64.tar.gz.sha256
+            sha256sum -c sz-macos-x86_64.tar.gz.sha256
+          )
+
+          git fetch --depth=1 origin main
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+
+          RELEASE_VERSION="$version" ARM_SHA256="$arm_sha" INTEL_SHA256="$intel_sha" python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          arm = os.environ["ARM_SHA256"]
+          intel = os.environ["INTEL_SHA256"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.]+)?", version):
+              raise SystemExit(f"invalid version: {version}")
+          for label, digest in (("arm", arm), ("intel", intel)):
+              if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit(f"invalid {label} sha256")
+
+          path = Path("Formula/sz.rb")
+          text = path.read_text()
+          text, count = re.subn(
+              r'(?m)^(  version ")[^"]+(")',
+              rf"\g<1>{version}\2",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"version replacements: {count}")
+
+          def replace_sha(source, block, digest):
+              pattern = rf'(on_{block} do\n(?:.*\n)*?      sha256 ")[^"]+(")'
+              updated, replaced = re.subn(pattern, rf"\g<1>{digest}\2", source, count=1)
+              if replaced != 1:
+                  raise SystemExit(f"{block} sha256 replacements: {replaced}")
+              return updated
+
+          text = replace_sha(text, "arm", arm)
+          text = replace_sha(text, "intel", intel)
+          if f'version "{version}"' not in text or arm not in text or intel not in text:
+              raise SystemExit("formula was not updated")
+          path.write_text(text)
+          PY
+
+          git add Formula/sz.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already matches ${tag}"
+          else
+            git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "chore: Homebrew formula を ${tag} に更新"
+            git push origin HEAD:main
+          fi
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: artifacts/**

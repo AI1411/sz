@@ -15,9 +15,8 @@ body:
       description: 現在のコードのどこに問題がありますか？
       placeholder: |
         例）
-        - `backend/internal/handler/disaster_handler.go` のメソッドが肥大化している（500行超）
-        - 複雑な条件分岐が多く、可読性が低い
-        - テストが書きにくい構造になっている
+        - `src/scanner/parallel.zig` のスキャン処理が長く、テストを足しにくい
+        - 同じモジュール定義が `build.zig` に繰り返されている
     validations:
       required: true
 
@@ -28,9 +27,8 @@ body:
       description: どのようにリファクタリングしますか？
       placeholder: |
         例）
-        - ハンドラーを複数のサブハンドラーに分割
-        - 共通ロジックをユースケース層に移動
-        - バリデーションロジックを独立した関数に抽出
+        - ディレクトリ走査と集計を関数に分ける
+        - テストモジュールの定義を配列とループにまとめる
     validations:
       required: true
 
@@ -70,9 +68,8 @@ body:
       description: このリファクタリングによってどのようなメリットがありますか？
       placeholder: |
         例）
-        - コードの可読性が向上し、新規メンバーのオンボーディングが容易になる
-        - テストカバレッジを80%→95%に向上できる
-        - 処理速度が30%改善される
+        - スキャナの流れを追えるようになる
+        - テストを足すときに `build.zig` の追記が短くなる
     validations:
       required: true
 
@@ -83,9 +80,9 @@ body:
       description: 主にどのファイルを変更しますか？
       placeholder: |
         例）
-        - backend/internal/handler/disaster_handler.go
-        - backend/internal/usecase/disaster_usecase.go
-        - backend/internal/handler/handler_test.go
+        - src/scanner/parallel.zig
+        - src/main.zig
+        - build.zig
     validations:
       required: false
 
@@ -95,10 +92,9 @@ body:
       label: 破壊的変更
       description: このリファクタリングは既存機能に影響しますか？（いずれも選択しない場合は「破壊的変更なし（内部実装のみ）」とみなします）
       options:
-        - label: API仕様の変更が必要
-        - label: データベーススキーマの変更が必要
-        - label: 環境変数の変更が必要
-        - label: フロントエンドの変更が必要
+        - label: CLI のオプションや終了コードの変更が必要
+        - label: JSON / CSV の出力形式の変更が必要
+        - label: リリース成果物や Homebrew formula の変更が必要
 
   - type: textarea
     id: testing-strategy
@@ -107,9 +103,8 @@ body:
       description: どのようにリファクタリングの安全性を確保しますか？
       placeholder: |
         例）
-        - 既存のユニットテストが全てパスすることを確認
-        - リファクタリング後のテストカバレッジを維持/向上
-        - E2Eテストで主要フローを検証
+        - `zig fmt --check` と `zig build test` が通る
+        - 既存の出力回帰テストを維持する
     validations:
       required: false
 

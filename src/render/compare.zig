@@ -6,6 +6,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const snapshot_mod = @import("snapshot");
+const term_safe = @import("term_safe");
 
 /// 変化の種類
 const ChangeKind = enum {
@@ -44,26 +45,13 @@ fn fmtPct(buf: []u8, diff: i64, prev: u64) []const u8 {
 }
 
 /// 現在のスキャン結果とスナップショットを比較して差分テーブルを出力する。
+/// 子エントリも再帰的に比較する。名前は `src/lib` のように親からの相対パスで出す。
 pub fn render(
     writer: anytype,
     allocator: std.mem.Allocator,
     current: *const types.DirEntry,
     snap: *const snapshot_mod.Snapshot,
 ) !void {
-    // スナップショットのエントリを path → size のマップに変換
-    var snap_map = std.StringHashMap(u64).init(allocator);
-    defer snap_map.deinit();
-    for (snap.entries) |e| {
-        try snap_map.put(e.path, e.size);
-    }
-
-    // 現在のエントリを name → size のマップに変換
-    var cur_map = std.StringHashMap(u64).init(allocator);
-    defer cur_map.deinit();
-    for (current.children) |*child| {
-        try cur_map.put(child.nameSlice(), child.total_size);
-    }
-
     // ヘッダー: ルートパス、合計サイズ、差分
     var root_size_buf: [16]u8 = undefined;
     const root_size_str = size_fmt.fmt(&root_size_buf, current.total_size);
@@ -73,8 +61,9 @@ pub fn render(
     var diff_buf: [32]u8 = undefined;
     const diff_str = fmtDiff(&diff_buf, total_diff);
 
-    try writer.print("  {s}  ·  {s} ({s} since snapshot)\n\n", .{
-        current.nameSlice(),
+    try writer.writeAll("  ");
+    try term_safe.write(writer, current.nameSlice());
+    try writer.print("  ·  {s} ({s} since snapshot)\n\n", .{
         root_size_str,
         diff_str,
     });
@@ -83,52 +72,88 @@ pub fn render(
     try writer.writeAll("  CHANGE      SIZE        DIFF        NAME\n");
     try writer.writeAll("  ─────────────────────────────────────────────────────\n");
 
-    // 現在のエントリを出力（NEW + 変化）
-    for (current.children) |*child| {
+    try renderLevel(writer, allocator, current.children, snap.entries, "");
+}
+
+fn renderLevel(
+    writer: anytype,
+    allocator: std.mem.Allocator,
+    children: []const types.DirEntry,
+    snap_entries: []const snapshot_mod.SnapshotEntry,
+    prefix: []const u8,
+) !void {
+    var snap_index = std.StringHashMap(usize).init(allocator);
+    defer snap_index.deinit();
+    for (snap_entries, 0..) |entry, i| {
+        try snap_index.put(entry.path, i);
+    }
+
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+
+    for (children) |*child| {
         const name = child.nameSlice();
-        var size_buf: [16]u8 = undefined;
-        const size_str = size_fmt.fmt(&size_buf, child.total_size);
+        try seen.put(name, {});
+        const display = try joinDisplay(allocator, prefix, name);
+        defer allocator.free(display);
 
-        if (snap_map.get(name)) |prev_size| {
-            const diff: i64 = @as(i64, @intCast(child.total_size)) - @as(i64, @intCast(prev_size));
-            var diff_row_buf: [32]u8 = undefined;
-            const diff_row_str = fmtDiff(&diff_row_buf, diff);
-
-            if (diff == 0) {
-                try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-                    "unchanged", size_str, diff_row_str, name,
-                });
-            } else {
-                var pct_buf: [16]u8 = undefined;
-                const pct_str = fmtPct(&pct_buf, diff, prev_size);
-                try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-                    pct_str, size_str, diff_row_str, name,
-                });
+        if (snap_index.get(name)) |idx| {
+            const prev = snap_entries[idx];
+            try writeSizeChange(writer, display, child.total_size, prev.size);
+            if (child.children.len > 0 or prev.children.len > 0) {
+                try renderLevel(writer, allocator, child.children, prev.children, display);
             }
         } else {
-            // スナップショットに存在しない → NEW
-            var new_diff_buf: [32]u8 = undefined;
-            const new_diff_str = fmtDiff(&new_diff_buf, @intCast(child.total_size));
-            try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-                "NEW", size_str, new_diff_str, name,
-            });
+            // このノードごと新しい。子孫のサイズは total に含まれる。
+            try writeMarked(writer, "NEW", child.total_size, @intCast(child.total_size), display);
         }
     }
 
-    // DELETED: スナップショットにあるが現在のスキャンにないエントリ
-    var snap_iter = snap_map.iterator();
-    while (snap_iter.next()) |entry| {
-        const name = entry.key_ptr.*;
-        if (!cur_map.contains(name)) {
-            const prev_size = entry.value_ptr.*;
-            const del_diff: i64 = -@as(i64, @intCast(prev_size));
-            var del_diff_buf: [32]u8 = undefined;
-            const del_diff_str = fmtDiff(&del_diff_buf, del_diff);
-            try writer.print("  {s:<10}  {s:>9}  {s:>10}  {s}\n", .{
-                "DELETED", "---", del_diff_str, name,
-            });
-        }
+    for (snap_entries) |entry| {
+        if (seen.contains(entry.path)) continue;
+        const display = try joinDisplay(allocator, prefix, entry.path);
+        defer allocator.free(display);
+        const del_diff: i64 = -@as(i64, @intCast(entry.size));
+        var del_diff_buf: [32]u8 = undefined;
+        const del_diff_str = fmtDiff(&del_diff_buf, del_diff);
+        try writeRow(writer, "DELETED", "---", del_diff_str, display);
     }
+}
+
+fn joinDisplay(allocator: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
+    if (prefix.len == 0) return allocator.dupe(u8, name);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, name });
+}
+
+fn writeSizeChange(writer: anytype, name: []const u8, current_size: u64, prev_size: u64) !void {
+    var size_buf: [16]u8 = undefined;
+    const size_str = size_fmt.fmt(&size_buf, current_size);
+    const diff: i64 = @as(i64, @intCast(current_size)) - @as(i64, @intCast(prev_size));
+    var diff_row_buf: [32]u8 = undefined;
+    const diff_row_str = fmtDiff(&diff_row_buf, diff);
+
+    if (diff == 0) {
+        try writeRow(writer, "unchanged", size_str, diff_row_str, name);
+        return;
+    }
+
+    var pct_buf: [16]u8 = undefined;
+    const pct_str = fmtPct(&pct_buf, diff, prev_size);
+    try writeRow(writer, pct_str, size_str, diff_row_str, name);
+}
+
+fn writeMarked(writer: anytype, label: []const u8, size: u64, diff: i64, name: []const u8) !void {
+    var size_buf: [16]u8 = undefined;
+    const size_str = size_fmt.fmt(&size_buf, size);
+    var diff_buf: [32]u8 = undefined;
+    const diff_str = fmtDiff(&diff_buf, diff);
+    try writeRow(writer, label, size_str, diff_str, name);
+}
+
+fn writeRow(writer: anytype, label: []const u8, size_str: []const u8, diff_str: []const u8, name: []const u8) !void {
+    try writer.print("  {s:<10}  {s:>9}  {s:>10}  ", .{ label, size_str, diff_str });
+    try term_safe.write(writer, name);
+    try writer.writeByte('\n');
 }
 
 // ─── tests ───────────────────────────────────────────────────────────────────
@@ -219,4 +244,78 @@ test "render: compare shows DELETED entries" {
     const output = buf.items;
     try std.testing.expect(std.mem.indexOf(u8, output, "DELETED") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "tmp") != null);
+}
+
+fn namedEntry(name: []const u8, total_size: u64, children: []types.DirEntry) types.DirEntry {
+    return .{
+        .name = name.ptr,
+        .name_len = @intCast(name.len),
+        .total_size = total_size,
+        .file_count = 1,
+        .dir_count = 0,
+        .children = children,
+        .depth = 1,
+    };
+}
+
+// トップレベルの合計が同じでも、孫の増減・追加・削除を出す。
+test "render: compare reports nested changes" {
+    const lib_name = "lib";
+    const fresh_name = "fresh";
+    const lib = namedEntry(lib_name, 80, &.{});
+    const fresh = namedEntry(fresh_name, 20, &.{});
+    var src_children = [_]types.DirEntry{ lib, fresh };
+    const src_name = "src";
+    var src = namedEntry(src_name, 100, &src_children);
+    src.dir_count = 1;
+    var root_children = [_]types.DirEntry{src};
+    const root_name = "project";
+    const root = namedEntry(root_name, 100, &root_children);
+
+    var snap_src_children = [_]snapshot_mod.SnapshotEntry{
+        .{ .path = "lib", .size = 40, .children = &.{} },
+        .{ .path = "other", .size = 60, .children = &.{} },
+    };
+    var snap_entries = [_]snapshot_mod.SnapshotEntry{
+        .{ .path = "src", .size = 100, .children = &snap_src_children },
+    };
+    const snap = snapshot_mod.Snapshot{
+        .root_path = "/tmp/project",
+        .absolute_path = "/tmp/project",
+        .total_size = 100,
+        .entries = &snap_entries,
+    };
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, &snap);
+
+    const output = buf.items;
+    try std.testing.expect(std.mem.indexOf(u8, output, "unchanged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "src/lib") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "src/fresh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "NEW") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "src/other") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "DELETED") != null);
+}
+
+test "render: control characters in directory names are visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    const child = namedEntry(hostile, 10, &.{});
+    var children = [_]types.DirEntry{child};
+    const root_name = "project";
+    const root = namedEntry(root_name, 10, &children);
+
+    const snap = snapshot_mod.Snapshot{
+        .root_path = "/tmp/project",
+        .total_size = 0,
+        .entries = &.{},
+    };
+
+    var buf: std.ArrayList(u8) = .{};
+    defer buf.deinit(std.testing.allocator);
+    try render(buf.writer(std.testing.allocator), std.testing.allocator, &root, &snap);
+
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "esc?[31mRED?[2Jx") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 0x1b) == null);
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("types");
 const size_fmt = @import("size_fmt");
 const bar = @import("bar");
+const ansi = @import("ansi");
 
 pub const RenderOptions = struct {
     /// 表示する最大深さ（デフォルト: 3）
@@ -34,7 +35,11 @@ pub fn render(
     // ルートエントリを表示（コネクタなし）
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, root.total_size);
-    try writer.print("  {s:>7}  {s}\n", .{ size_str, root.nameSlice() });
+    try writer.writeAll("  ");
+    try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
+    try writer.writeAll("  ");
+    try ansi.writeDir(writer, root.nameSlice(), opts.color);
+    try writer.writeByte('\n');
 
     // 子エントリを再帰的に表示
     // prefix_buf: 各深さのインデントを蓄積するバッファ（最大深さ255 × 最大6バイト = 1530バイト）
@@ -65,13 +70,14 @@ fn renderEntry(
     else
         0.0;
 
-    try writer.print("  {s}{s}{s:>7}  {s}  ", .{
-        prefix,
-        connector,
-        size_str,
-        entry.nameSlice(),
-    });
-    try bar.draw(writer, ratio, opts.bar_width);
+    try writer.writeAll("  ");
+    try writer.writeAll(prefix);
+    try writer.writeAll(connector);
+    try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
+    try writer.writeAll("  ");
+    try ansi.writeDir(writer, entry.nameSlice(), opts.color);
+    try writer.writeAll("  ");
+    try bar.drawBar(writer, ratio, opts.bar_width, opts.color);
     try writer.writeByte('\n');
 }
 
@@ -126,13 +132,14 @@ fn renderChildren(
         var name_buf: [64]u8 = undefined;
         const name_str = std.fmt.bufPrint(&name_buf, "({d} others)", .{others_count}) catch "(others)";
 
-        try writer.print("  {s}{s}{s:>7}  {s}  ", .{
-            prefix_buf[0..prefix_len],
-            CONNECTOR_LAST,
-            size_str,
-            name_str,
-        });
-        try bar.draw(writer, ratio, opts.bar_width);
+        try writer.writeAll("  ");
+        try writer.writeAll(prefix_buf[0..prefix_len]);
+        try writer.writeAll(CONNECTOR_LAST);
+        try ansi.writePadded(writer, size_str, size_fmt.display_width, ansi.size_color, opts.color);
+        try writer.writeAll("  ");
+        try writer.writeAll(name_str);
+        try writer.writeAll("  ");
+        try bar.drawBar(writer, ratio, opts.bar_width, opts.color);
         try writer.writeByte('\n');
     }
 }
@@ -243,6 +250,70 @@ test "render: others aggregate size is correct" {
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "(2 others)"));
 }
 
+test "render: control characters in directory names are visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(hostile, 10, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 3, .top = 10, .color = false, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    const safe = "esc?[31mRED?[2Jx";
+    const first = std.mem.indexOf(u8, out, safe) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfPos(u8, out, first + safe.len, safe) != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0x7f) == null);
+}
+
+test "render: color paints directory names, sizes, and bars" {
+    var children = [_]types.DirEntry{
+        makeEntry("alpha", 512, &.{}),
+    };
+    const root = makeEntry(".", 1024, &children);
+
+    var plain_buf: [512]u8 = undefined;
+    var plain = std.io.fixedBufferStream(&plain_buf);
+    try render(plain.writer(), &root, .{ .depth = 3, .top = 10, .color = false, .bar_width = 4 }, 0);
+    try std.testing.expectEqualStrings(
+        "     1.0 KB  .\n" ++
+            "  └──     512 B  alpha  ▓▓░░  50.0%\n" ++
+            "\n  0 files, 0 dirs, 0ms\n",
+        plain.getWritten(),
+    );
+
+    var color_buf: [512]u8 = undefined;
+    var colored = std.io.fixedBufferStream(&color_buf);
+    try render(colored.writer(), &root, .{ .depth = 3, .top = 10, .color = true, .bar_width = 4 }, 0);
+    const out = colored.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.size_color ++ "1.0 KB" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ "alpha" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.bar_filled ++ "▓▓" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.bar_empty ++ "░░" ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.percent_color ++ "50.0%" ++ ansi.reset) != null);
+}
+
+test "render: color keeps control characters in names visible" {
+    const hostile = "esc\x1b[31mRED\x1b[2Jx";
+    var children = [_]types.DirEntry{
+        makeEntry(hostile, 10, &.{}),
+    };
+    const root = makeEntry(hostile, 10, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 3, .top = 10, .color = true, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    const safe = "esc?[31mRED?[2Jx";
+    try std.testing.expect(std.mem.indexOf(u8, out, ansi.dir ++ safe ++ ansi.reset) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2J") == null);
+}
+
 test "render: footer contains file/dir counts and scan time" {
     const root = makeEntry(".", 0, &.{});
 
@@ -254,4 +325,30 @@ test "render: footer contains file/dir counts and scan time" {
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "0 files"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "0 dirs"));
     try std.testing.expect(std.mem.containsAtLeast(u8, out, 1, "42ms"));
+}
+
+fn nameColumn(out: []const u8, name: []const u8) !usize {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, name)) |at| return at;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "render: size column aligns 100.0 MB with 1023.9 KB" {
+    // 100.0 MB は 8 文字、1023.9 KB は 9 文字。幅 7 だと名前の開始位置がずれる。
+    var children = [_]types.DirEntry{
+        makeEntry("wide", 100 * 1024 * 1024, &.{}),
+        makeEntry("nine", 1_048_474, &.{}),
+    };
+    const root = makeEntry(".", children[0].total_size + children[1].total_size, &children);
+
+    var buf: [2048]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try render(fbs.writer(), &root, .{ .depth = 1, .top = 10, .color = false, .bar_width = 4 }, 0);
+
+    const out = fbs.getWritten();
+    try std.testing.expectEqual(try nameColumn(out, "wide"), try nameColumn(out, "nine"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "100.0 MB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "1023.9 KB") != null);
 }

@@ -1,15 +1,19 @@
 /// queue.zig - スレッドセーフ MPMC ワークキュー (Issue #16)
 ///
 /// 複数スレッドから安全にディレクトリパスを enqueue/dequeue できる。
-/// Mutex + CondVar による実装。全ワーカーがアイドルかつキューが空の場合に完了を検出する。
+/// Mutex + CondVar による実装。取り出しは先頭インデックスで O(1)。
+/// 複数件は一度のロックで積む。全ワーカーがアイドルかつキューが空のとき完了にする。
 const std = @import("std");
 
 /// ディレクトリパスを格納するワークアイテム。
 pub const WorkItem = struct {
-    /// スキャン対象ディレクトリのフルパス (arena allocator 上の文字列)
+    /// 警告表示用のパス。開き直しには使わない。
     path: []const u8,
     /// ユーザー定義コンテキスト (worker.zig では *ScanNode にキャストする)
     context: ?*anyopaque = null,
+    /// 親 fd から openat 済みのディレクトリ。処理側が close する。
+    /// 未設定のとき、パス文字列では開き直さない。
+    dir: ?std.fs.Dir = null,
 };
 
 /// スレッドセーフ MPMC ワークキュー。
@@ -26,6 +30,8 @@ pub const WorkQueue = struct {
     /// 全ワーカーがアイドルかつキューが空になるまで待つ条件変数
     all_done: std.Thread.Condition = .{},
     items: std.ArrayList(WorkItem) = .{},
+    /// `items[head..]` が未取り出し。先頭は消費済み。
+    head: usize = 0,
     allocator: std.mem.Allocator,
     /// 現在アクティブに処理中のワーカー数
     active_workers: u32 = 0,
@@ -40,12 +46,46 @@ pub const WorkQueue = struct {
         self.items.deinit(self.allocator);
     }
 
+    fn pending(self: *const WorkQueue) usize {
+        return self.items.items.len - self.head;
+    }
+
+    /// 消費済みが溜まったら未取り出し分を先頭へ詰める。ロックを持った状態で呼ぶ。
+    fn prepareForAppend(self: *WorkQueue) void {
+        if (self.head == 0) return;
+        if (self.head == self.items.items.len) {
+            self.head = 0;
+            self.items.clearRetainingCapacity();
+            return;
+        }
+        if (self.head > 64 and self.head > self.items.items.len / 2) {
+            const rest = self.items.items[self.head..];
+            std.mem.copyForwards(WorkItem, self.items.items[0..rest.len], rest);
+            self.items.shrinkRetainingCapacity(rest.len);
+            self.head = 0;
+        }
+    }
+
     /// ワークアイテムをキューに追加する。
     pub fn enqueue(self: *WorkQueue, item: WorkItem) !void {
+        var batch = [_]WorkItem{item};
+        try self.enqueueMany(&batch);
+    }
+
+    /// 複数件を一度のロックで積む。1 件なら signal、2 件以上なら broadcast。
+    /// 容量が足りなければ 1 件も追加しない。
+    pub fn enqueueMany(self: *WorkQueue, batch: []const WorkItem) !void {
+        if (batch.len == 0) return;
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.items.append(self.allocator, item);
-        self.not_empty.signal();
+        self.prepareForAppend();
+        try self.items.ensureUnusedCapacity(self.allocator, batch.len);
+        for (batch) |item| self.items.appendAssumeCapacity(item);
+        if (batch.len == 1) {
+            self.not_empty.signal();
+        } else {
+            self.not_empty.broadcast();
+        }
     }
 
     /// キューからアイテムを取り出す。
@@ -55,12 +95,17 @@ pub const WorkQueue = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        while (self.items.items.len == 0) {
+        while (self.pending() == 0) {
             if (self.closed) return null;
             self.not_empty.wait(&self.mutex);
         }
 
-        const item = self.items.orderedRemove(0);
+        const item = self.items.items[self.head];
+        self.head += 1;
+        if (self.head == self.items.items.len) {
+            self.head = 0;
+            self.items.clearRetainingCapacity();
+        }
         self.active_workers += 1;
         return item;
     }
@@ -71,7 +116,7 @@ pub const WorkQueue = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.active_workers -= 1;
-        if (self.active_workers == 0 and self.items.items.len == 0) {
+        if (self.active_workers == 0 and self.pending() == 0) {
             self.all_done.broadcast();
         }
     }
@@ -89,7 +134,7 @@ pub const WorkQueue = struct {
     pub fn waitUntilDone(self: *WorkQueue) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        while (self.active_workers > 0 or self.items.items.len > 0) {
+        while (self.active_workers > 0 or self.pending() > 0) {
             self.all_done.wait(&self.mutex);
         }
         // 全作業完了 → キューをクローズして待機中ワーカーを起こす
@@ -182,4 +227,44 @@ test "concurrent enqueue and dequeue" {
     consumer2.join();
 
     try std.testing.expectEqual(@as(u32, n), consumed.load(.monotonic));
+}
+
+test "enqueueMany keeps fifo order across a partial drain" {
+    var q = WorkQueue.init(std.testing.allocator);
+    defer q.deinit();
+
+    try q.enqueueMany(&.{});
+
+    var labels: [100][16]u8 = undefined;
+    var first: [100]WorkItem = undefined;
+    for (&first, 0..) |*item, i| {
+        const path = std.fmt.bufPrint(&labels[i], "/n/{d}", .{i}) catch unreachable;
+        item.* = .{ .path = path };
+    }
+    try q.enqueueMany(&first);
+    q.close();
+
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        const item = q.dequeue() orelse return error.TestExpectedEqual;
+        var buf: [16]u8 = undefined;
+        const expect = std.fmt.bufPrint(&buf, "/n/{d}", .{i}) catch unreachable;
+        try std.testing.expectEqualStrings(expect, item.path);
+        q.finishWorker();
+    }
+
+    var extra_buf: [16]u8 = undefined;
+    const extra = std.fmt.bufPrint(&extra_buf, "/n/{d}", .{100}) catch unreachable;
+    try q.enqueue(.{ .path = extra });
+
+    var expect_n: usize = 80;
+    while (q.dequeue()) |item| {
+        var buf: [16]u8 = undefined;
+        const n: usize = if (expect_n < 100) expect_n else 100;
+        const expect = std.fmt.bufPrint(&buf, "/n/{d}", .{n}) catch unreachable;
+        try std.testing.expectEqualStrings(expect, item.path);
+        expect_n = if (expect_n < 100) expect_n + 1 else 101;
+        q.finishWorker();
+    }
+    try std.testing.expectEqual(@as(usize, 101), expect_n);
 }

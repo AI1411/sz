@@ -13,7 +13,7 @@ body:
     attributes:
       label: 解決したい課題
       description: どのような課題や不便さがありますか？
-      placeholder: 例）現在、査定申請の一括アップロード機能がないため、複数の申請を個別に登録する必要があり、作業が非効率である
+      placeholder: 例）スキャン結果をあとから見返すとき、JSON 以外の差分が残せず比較しづらい
     validations:
       required: true
 
@@ -22,7 +22,7 @@ body:
     attributes:
       label: 提案する解決策
       description: どのような機能があれば課題が解決されますか？
-      placeholder: 例）CSVファイルから査定申請データを一括インポートできる機能を追加する
+      placeholder: 例）スキャン結果を HTML のレポートとして書き出せるようにする
     validations:
       required: true
 
@@ -32,10 +32,9 @@ body:
       label: 対象ユーザー
       description: この機能は主にどのユーザー向けですか？
       options:
-        - 市町村/土地改良区
-        - 都道府県
-        - 地方農政局
-        - 農林水産本省
+        - コマンドラインでサイズを見る人
+        - TUI でディレクトリを探索する人
+        - CI やスクリプトから呼び出す人
         - 全ユーザー
     validations:
       required: true
@@ -58,9 +57,8 @@ body:
       label: 期待される効果
       description: この機能が実装されると、どのようなメリットがありますか？
       placeholder: |
-        - 査定申請の登録作業時間が50%削減される
-        - データ入力ミスが減少する
-        - 災害発生時の初動対応が迅速化される
+        - スキャン結果をリポジトリに残せる
+        - CI のログからサイズの変化を追える
     validations:
       required: false
 
@@ -69,7 +67,7 @@ body:
     attributes:
       label: 代替案
       description: 他に考えられる解決方法はありますか？
-      placeholder: 例）一括アップロードの代わりに、申請フォームのコピー機能を追加する
+      placeholder: 例）HTML の代わりに、既存の JSON を別ツールで整形する
     validations:
       required: false
 
@@ -79,10 +77,9 @@ body:
       label: 受け入れ基準
       description: この機能が「完成した」と判断する基準は何ですか？
       placeholder: |
-        - [ ] CSVファイルをアップロードできる
-        - [ ] バリデーションエラーを適切に表示する
-        - [ ] 100件以上のデータを一括登録できる
-        - [ ] エラーログが記録される
+        - [ ] `sz --html report.html` でファイルが書ける
+        - [ ] ツリーのサイズと件数が JSON 出力と一致する
+        - [ ] 書けないパスは走査前にエラーになる
     validations:
       required: false
 

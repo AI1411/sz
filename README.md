@@ -1,15 +1,15 @@
 # sz
 
-ディレクトリサイズビジュアライザー。並列スキャンで `du` より短い時間で結果を出し、インタラクティブな TUI モードも備えています。
+高速なディレクトリサイズビジュアライザー。`du` より速く、インタラクティブな TUI モードも備えています。
 
 ## 特徴
 
-- **並列スキャン**: 既定で CPU コア数ぶんのワーカーがディレクトリを走査
-- **ツリー表示 / フラット表示**: ディレクトリ単位でサイズと割合を可視化 (個々のファイルは表示しません)
+- **高速スキャン**: 並列ワーカーがディレクトリを走査する（Linux と macOS で同じスキャナ）
+- **ツリー表示 / フラット表示**: ディレクトリ構造を見やすく可視化
 - **インタラクティブ TUI**: キーボード操作でディレクトリを探索・削除
-- **フィルタリング**: サイズ・ディレクトリ名・更新日時・プリセットで絞り込み
+- **フィルタリング**: サイズ・名前・更新日時・プリセットで絞り込み
 - **エクスポート**: JSON / CSV 形式で出力、スナップショット比較
-- **Zig 製**: 単一バイナリで外部ライブラリ不要
+- **Zig 製**: 単一バイナリで依存なし
 
 ## Installation
 
@@ -22,7 +22,7 @@ brew install sz
 
 ### Build from source
 
-Requirements: [Zig](https://ziglang.org/) 0.15.x. The release build uses 0.15.2. Newer versions are untested.
+Requirements: [Zig](https://ziglang.org/) 0.15.x. CI and the release build use 0.15.2. Newer versions are untested.
 
 ```sh
 git clone https://github.com/AI1411/sz.git
@@ -57,6 +57,9 @@ sz /home/user
 # 深さ2まで表示、上位5件に絞る
 sz -d 2 -t 5 /var/log
 
+# 値の密着、スイッチの結合、- で始まるディレクトリ
+sz --depth=2 -Lx -- -dir
+
 # フラット表示 (サイズ降順)
 sz --flat /usr/local
 
@@ -70,34 +73,53 @@ sz -i /home/user
 |-----------|------|
 | `-d, --depth <N>` | 表示する最大深さ (デフォルト: 3) |
 | `-t, --top <N>` | ディレクトリあたりの最大表示件数 (デフォルト: 10) |
-| `-j, --jobs <N>` | 並列ワーカー数 (デフォルト: CPU コア数) |
+| `-j, --jobs <N>` | 並列ワーカー数 (デフォルト: min(CPU コア数, 8)、上限は CPU 数の 4 倍かつ 256) |
 | `--flat` | フラット表示 (サイズ降順) |
-| `-L, --follow-links` | シンボリックリンクを追跡 (リンク先がディレクトリの場合、中身は辿りません) |
+| `-L, --follow-links` | シンボリックリンクを追跡 |
 | `-x, --cross-mount` | マウントポイントを跨いでスキャン (デフォルトは跨がない。`du -x` とは逆の意味) |
-| `-m, --min <SIZE>` | SIZE 以上のディレクトリのみ表示 (例: `100MB`) |
-| `-M, --max <SIZE>` | SIZE 以下のディレクトリのみ表示 |
-| `--exclude PATTERN` | 名前が PATTERN に一致するディレクトリを表示から除外 (繰り返し指定可、カンマ区切り可) |
-| `--only PATTERN` | 名前が PATTERN に一致するディレクトリのみ表示 (繰り返し指定可、カンマ区切り可) |
+| `-m, --min <SIZE>` | SIZE 以上のエントリのみ表示 (例: `100MB`) |
+| `-M, --max <SIZE>` | SIZE 以下のエントリのみ表示 |
+| `--exclude PATTERN` | PATTERN に一致するエントリを除外 (繰り返し指定可、カンマ区切り可) |
+| `--only PATTERN` | PATTERN に一致するエントリのみ表示 (繰り返し指定可、カンマ区切り可) |
 | `--preset NAME` | プリセットフィルタを適用 (`dev`, `media`, `logs`) |
 | `--json` | JSON 形式で stdout に出力 |
 | `--csv` | CSV 形式で stdout に出力 |
-| `--save <PATH>` | スキャン結果を JSON スナップショットとして保存 (画面には何も出力しません) |
+| `--save <PATH>` | スキャン結果を JSON スナップショットとして保存 |
 | `--apparent` | ディスク使用量ではなく見かけ上のサイズ (`st_size`) を使用 |
-| `--older <Nd>` | 更新日時が N 日より古いディレクトリのみ表示 (例: `30d`) |
-| `--assert-max <SZ>` | 合計サイズが SIZE を超えたら exit 1 (例: `500MB`) |
+| `--older <Nd>` | N 日より古いエントリのみ表示 (例: `30d`) |
+| `--assert-max <SZ>` | フィルタ後の合計サイズが SIZE を超えたら exit 1 (例: `500MB`) |
 | `--compare <PATH>` | 保存済み JSON スナップショットと比較 |
 | `-1, --one-level` | 1 階層のみ表示 (`--depth 1` と同等) |
 | `-i, --interactive` | インタラクティブ TUI モードを起動 |
+| `--color <WHEN>` | 色付け。`auto`（既定）、`always`、`never` |
 | `-h, --help` | ヘルプを表示 |
 | `-V, --version` | バージョンを表示 |
+| `--` | 以降をオプションではなくパスとして扱う |
 
-オプションの書式と適用範囲は次のとおりです。
+値を取るオプションは `--depth=2` や `-d2` のように値を付けて書けます。スイッチは `-Lx` のように結合できます。`--` より後ろはパスなので、`-` で始まるディレクトリ名を指定できます。値を 1 つ取るオプションを繰り返すとエラーになります。`--exclude` と `--only` は繰り返せます。
 
-- **SIZE**: 整数と単位 `B`, `KB`, `MB`, `GB`, `TB` の組み合わせです。1 KB は 1024 バイトで、単位の大文字小文字は区別しません。単位を省略するとバイトとして扱います。`1.5GB` のような小数と、`K` や `KiB` のような表記は使えません。
-- **PATTERN**: ディレクトリ名に対する glob です。`*` は任意の文字列、`?` は任意の 1 文字に一致します。
-- **`--preset dev`**: `node_modules`, `.git`, `target`, `dist`, `build` などの開発用ディレクトリを `--exclude` に追加します。
-- **`-d` と `-t`**: ツリー表示に効きます。`--flat` は `-t` だけを使います。`--json` と `--csv` はどちらも無視し、全ディレクトリを出力します。
-- **出力モード**: `--assert-max`, `--compare`, `--save`, `--json`, `--csv`, `-i` を同時に指定すると、この並び順で最初の 1 つだけが実行されます。
+`--exclude` と `--only` はどちらもカンマ区切りです。パターンは `--preset` が追加するものも含めて 32 個までで、超えるとエラーになります。パターン自体にカンマは含められません。
+
+`--compare`、`--save`、`--json`、`--csv`、`-i`、`--flat` は同時に指定できません。矛盾する組み合わせと、`--assert-max` / `--min` / `--max` の不正なサイズ、存在しない `--compare` のファイルは、走査の前にエラーになります。`--assert-max` はこれらの出力のいずれか一つと併用でき、上限以内ならその出力を行います。
+
+SIZE は整数と単位 `B`、`KB`、`MB`、`GB`、`TB` の組み合わせです。1 KB は 1024 バイトで、単位の大文字と小文字は区別しません。単位を省略するとバイトとして扱います。`1.5GB` のような小数と、`K` や `KiB` のような表記はエラーになります。
+
+`-d` と `-t` はツリー表示に効きます。`--flat` は `-t` だけを使います。`--json` と `--csv` はどちらも無視し、全ディレクトリを出力します。
+
+`--color=auto`（既定）は、標準出力が端末で `NO_COLOR` が未設定または空のときだけ、ディレクトリ名・サイズ・バーに色を付けます。パイプやリダイレクトでは色を付けません。`--color=always` は常に色を付け、`--color=never` は消し、空でない `NO_COLOR` は `auto` の色を消します。
+
+## 終了コード
+
+| コード | 意味 |
+|--------|------|
+| 0 | スキャンが完了した。ヘルプとバージョンの表示も 0 |
+| 1 | 使い方の誤り、対象パスにアクセスできない、スキャンが不完全（権限拒否や読み飛ばし）、または `--assert-max` の超過 |
+
+開けないパスは次の形で stderr に出します。
+
+```text
+sz: cannot access '/nonexistent': No such file or directory
+```
 
 ## TUI モード
 
@@ -110,31 +132,28 @@ sz -i /home/user
 | `→` | 選択ディレクトリにドリルダウン |
 | `←` | 上位ディレクトリに戻る |
 | `s` | ソート順を切り替え (size → name → files → size) |
-| `d` | 選択アイテムを削除 (確認ダイアログで `y` を押すと実行) |
+| `d` | 選択アイテムを削除 (確認ダイアログあり) |
 | `q` | 終了 |
 
 ターミナルをリサイズすると自動的に再描画されます (SIGWINCH 対応)。
 
-> [!WARNING]
-> `Enter` で展開した子ディレクトリを `d` で削除しないでください。親の階層にある同名のディレクトリが代わりに削除されます ([#69](https://github.com/AI1411/sz/issues/69))。削除したいディレクトリには `→` でドリルダウンしてから `d` を押してください。削除はゴミ箱を経由せず、元に戻せません。
-
 ## フィルタ例
+
+`--exclude` / `--only` / `--min` / `--max` / `--older` / `--preset` で除外したエントリは、合計サイズ・ファイル数・ディレクトリ数・割合バー・`--assert-max` に含まれません。残したディレクトリの直下にあるファイルは合計に残ります。`--only` と `media` / `logs` プリセットは、パターンに一致したファイルだけを数えます。拡張子の大文字と小文字は区別しません。
 
 ```sh
 # 100MB 以上のディレクトリのみ表示
 sz -m 100MB /var
 
-# node_modules を表示から除外
+# node_modules を除外
 sz --exclude node_modules ~/projects
 
-# 30 日以上更新されていないディレクトリを表示
+# 配下のファイルが 30 日以上更新されていないディレクトリを表示
 sz --older 30d ~/Downloads
 
 # CI でサイズ上限チェック (超えたら exit 1)
 sz --assert-max 500MB ./dist
 ```
-
-フィルタは表示するディレクトリを絞り込むだけです。ルートの合計サイズ、ファイル数、`--assert-max` の判定には、除外したディレクトリも含まれます。
 
 ## エクスポートと比較
 
@@ -146,26 +165,25 @@ sz --save baseline.json /home/user
 sz --compare baseline.json /home/user
 
 # JSON で出力
-sz --json /var/log | jq -r '.entries[].path'
+sz --json /var/log | jq '.entries[].name'
 ```
 
-`--compare` には、スナップショットを保存したときと同じ `PATH` とオプションを指定してください。別のディレクトリを指定すると、すべての項目が新規として表示されます。
-
-JSON の構造は次のとおりです。`path` はディレクトリ名、`size` はバイト数、`percentage` は親ディレクトリに対する割合です。`children` は `entries` と同じ形で入れ子になります。
+JSON の構造は次のとおりです。`path` は `PATH` からの相対パス、`size` はバイト数、`percentage` はルートの合計サイズに対する割合です。`children` は `entries` と同じ形で入れ子になります。
 
 ```json
 {
   "root": "src",
-  "total_size": 258048,
-  "total_files": 23,
+  "total_size": 483328,
+  "total_files": 24,
   "total_dirs": 5,
   "scan_time_ms": 0,
   "entries": [
     {
-      "path": "scanner",
-      "size": 90112,
-      "percentage": 34.9,
-      "files": 6,
+      "name": "render",
+      "path": "render",
+      "size": 151552,
+      "percentage": 31.4,
+      "files": 5,
       "dirs": 0,
       "children": []
     }
@@ -173,7 +191,7 @@ JSON の構造は次のとおりです。`path` はディレクトリ名、`size
 }
 ```
 
-CSV の列は `path,size_bytes,files,dirs,percentage` です。JSON と違い、`path` は `PATH` から始まるパス (例: `src/scanner`)、`percentage` はルートの合計サイズに対する割合です。
+CSV の列は `path,size_bytes,files,dirs,percentage` です。CSV の `path` は `PATH` から始まります (例: `src/render`)。
 
 ## スクリーンショット
 
@@ -211,16 +229,6 @@ $ sz --flat -t 5 ~/projects/myapp/src
   1ms
 ```
 
-## 既知の問題
-
-結果の正しさと安全性に関わる問題です。全件は [Issues](https://github.com/AI1411/sz/issues) にあります。
-
-- **TUI の削除**: 展開した子ディレクトリを削除すると、同名の別ディレクトリが削除されます ([#69](https://github.com/AI1411/sz/issues/69))。削除に失敗しても画面上は削除済みと表示されます ([#70](https://github.com/AI1411/sz/issues/70))。
-- **フィルタと合計**: フィルタで除外したディレクトリも、合計サイズと `--assert-max` の判定に含まれます ([#74](https://github.com/AI1411/sz/issues/74))。
-- **ファイル名でのフィルタ**: パターンはディレクトリ名にだけ適用されます。そのため `--only '*.log'`、`--preset media`、`--preset logs` は何も表示しません ([#75](https://github.com/AI1411/sz/issues/75))。`--older` はディレクトリ自身の更新日時で判定し、配下のファイルの更新日時は見ません ([#79](https://github.com/AI1411/sz/issues/79))。
-- **サイズの集計**: ハードリンクされたファイルはリンクの数だけ重複して計上されます ([#76](https://github.com/AI1411/sz/issues/76))。`-L` を指定しても、シンボリックリンク先のディレクトリは 0 B と表示されます ([#77](https://github.com/AI1411/sz/issues/77))。
-- **JSON / CSV の出力**: 名前に含まれる `"`、`,`、改行、制御文字をエスケープしません。そのような名前があると、出力が壊れます ([#81](https://github.com/AI1411/sz/issues/81), [#82](https://github.com/AI1411/sz/issues/82))。
-
 ## ベンチマーク
 
 ### 計測環境
@@ -230,25 +238,29 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | CPU | Apple M4 Max (16コア) |
 | RAM | 128 GB |
 | OS | macOS 26.7 |
-| ストレージ | 内蔵 SSD |
-| ビルド | `zig build -Doptimize=ReleaseFast` (sz 0.1.2, Zig 0.15.2) |
+| ビルド | `zig build -Doptimize=ReleaseFast` (Zig 0.15.2) |
 | 計測ツール | [hyperfine](https://github.com/sharkdp/hyperfine) 1.20.0 (warmup 3回, 20回計測) |
+| 指標 | 平均の実時間（wall clock）と CPU 時間（user + system） |
+| ワーカー数 | 既定は min(CPU コア数, 8)。この 16 コアでは `-j` なしで 8 スレッド |
 | 比較対象 | macOS 標準の `du`、gdu 5.34.4、dust 1.2.4、ncdu 2.9.2 (いずれも Homebrew 版) |
 
 ### 10 万ファイル (100,000 files)
 
 1,000 個のディレクトリに 1 KiB のファイルを 100 個ずつ置いたツリーを、ファイルキャッシュが効いた状態でスキャンした結果です。
 
-| ツール | 平均時間 (実時間) | CPU 時間 | sz との比 |
-|--------|---------|---------|----------|
-| gdu | 90.7 ± 4.2 ms | 871 ms | 0.95x |
-| **sz** | **95.9 ± 8.2 ms** | **1,098 ms** | **1.00x** |
-| dust | 108.8 ± 2.9 ms | 971 ms | 1.13x 遅い |
-| du | 130.2 ± 3.5 ms | 129 ms | 1.36x 遅い |
-| sz `-j 1` | 184.1 ± 4.9 ms | 183 ms | 1.92x 遅い |
-| ncdu | 185.9 ± 3.2 ms | 185 ms | 1.94x 遅い |
+| ツール | 平均実時間 | CPU 時間 | sz との比 |
+|--------|-----------|---------|----------|
+| **sz** | **79.0 ± 4.3 ms** | **609 ms** | **1.00x** |
+| gdu | 93.2 ± 5.0 ms | 944 ms | 1.18x 遅い |
+| sz `-j 16` | 103.8 ± 8.0 ms | 1,323 ms | 1.31x 遅い |
+| du | 107.2 ± 1.9 ms | 107 ms | 1.36x 遅い |
+| dust | 111.0 ± 6.3 ms | 975 ms | 1.40x 遅い |
+| sz `-j 1` | 170.7 ± 6.1 ms | 169 ms | 2.16x 遅い |
+| ncdu | 185.9 ± 15.2 ms | 184 ms | 2.35x 遅い |
 
-sz と gdu の差は計測のばらつきの範囲内です。sz は 16 ワーカーで実時間を短縮しますが、CPU 時間は `du` の約 8.5 倍かかります。ワーカーを 1 つにすると `du` より遅くなります。
+sz は 8 スレッドで実時間を短縮しますが、CPU 時間は `du` の約 5.7 倍かかります。ワーカーを 1 つにすると `du` より遅くなります。16 スレッドは 8 スレッドより実時間も CPU 時間も長くなります。
+
+Linux でもスキャナは同じですが、Linux では計測していません。
 
 ### 再現手順
 
@@ -269,6 +281,7 @@ cd ..
 # Homebrew 版 gdu のコマンド名は gdu-go
 hyperfine -N --warmup 3 --runs 20 \
   'sz bench' \
+  'sz -j 16 bench' \
   'sz -j 1 bench' \
   '/usr/bin/du -sh bench' \
   'gdu-go -n -p -c bench' \
@@ -290,30 +303,28 @@ macOS 上の Homebrew 版 (ncdu 2.9.2、dust 1.2.4、gdu 5.34.4) と比べた結
 | フィルタリング | ✅ | 限定的 | 限定的 | ✅ | 限定的 |
 | 単一バイナリ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 外部ライブラリ不要 | ✅ | ✅ | ❌ (ncurses, zstd) | ✅ | ✅ |
-| バイナリサイズ | **321 KB** | OS標準 | 385 KB | 2.3 MB | 19.6 MB |
+| バイナリサイズ | **397 KB** | OS標準 | 385 KB | 2.3 MB | 19.6 MB |
 
 ## プラットフォームサポート
 
-| プラットフォーム | 配布バイナリ | 確認状況 |
-|-----------------|:-----------:|---------|
-| macOS Apple Silicon (arm64) | ✅ | 動作確認済み |
-| macOS Intel (x86_64) | ✅ | クロスコンパイルのみ確認 |
-| Linux aarch64 (ARM/Raspberry Pi) | ❌ | Ubuntu 24.04 のコンテナで動作確認済み |
-| Linux x86_64 | ❌ | クロスコンパイルのみ確認 |
+| プラットフォーム | 配布 | 確認 |
+|-----------------|------|------|
+| macOS Apple Silicon (arm64) | Homebrew と `sz-macos-arm64` | CI（macos-15）でテスト。リリースジョブでビルド |
+| macOS Intel (x86_64) | Homebrew と `sz-macos-x86_64` | リリースジョブが macos-15 上でクロスコンパイル |
+| Linux x86_64 | なし。ソースから `zig build` | CI（ubuntu-latest）で `zig build test` |
+| Linux aarch64 | なし。ソースから `zig build` | リリースと CI の対象外。Ubuntu 24.04 のコンテナで手動確認 |
 
-配布バイナリは [GitHub Releases](https://github.com/AI1411/sz/releases) と Homebrew で入手できます。Linux ではソースからビルドしてください。クロスコンパイルするには `-Dtarget=x86_64-linux` のようにターゲットを指定します。
-
-ディレクトリの走査には、どのプラットフォームでも Zig 標準ライブラリを使います。`io_uring` などの Linux 専用の最適化は入っていません。
+Homebrew formula は macOS のみ。リリースに載るバイナリも macOS の 2 つだけ。
 
 ### バイナリサイズ
 
 | ビルドモード | サイズ (macOS arm64) | サイズ (Linux aarch64) |
 |------------|-------------------|----------------------|
-| `ReleaseFast` | 321 KB | 2.4 MB (デバッグ情報を含む) |
-| `ReleaseSmall` | 217 KB | 154 KB |
-| `ReleaseSmall` + strip | 180 KB | - |
+| `ReleaseFast` | 397 KB | 3.8 MB (デバッグ情報を含む) |
+| `ReleaseSmall` | 261 KB | 197 KB |
+| `ReleaseSmall` + strip | 213 KB | - |
 
-Linux 向けは静的リンクです。macOS 向けは OS 標準の `libSystem` だけを動的リンクします。
+macOS のバイナリは libSystem を動的リンクする。それ以外のライブラリはリンクしない。Linux でソースからビルドしたバイナリは静的リンクで、外部の libc には依存しない。Linux 列は配布物ではなく、ソースビルドのサイズ例。
 
 ## ライセンス
 
