@@ -22,7 +22,7 @@ brew install sz
 
 ### Build from source
 
-Requirements: [Zig](https://ziglang.org/) 0.15 or later
+Requirements: [Zig](https://ziglang.org/) 0.15.x. CI and the release build use 0.15.2. Newer versions are untested.
 
 ```sh
 git clone https://github.com/AI1411/sz.git
@@ -76,7 +76,7 @@ sz -i /home/user
 | `-j, --jobs <N>` | 並列ワーカー数 (デフォルト: min(CPU コア数, 8)、上限は CPU 数の 4 倍かつ 256) |
 | `--flat` | フラット表示 (サイズ降順) |
 | `-L, --follow-links` | シンボリックリンクを追跡 |
-| `-x, --cross-mount` | マウントポイントを跨いでスキャン |
+| `-x, --cross-mount` | マウントポイントを跨いでスキャン (デフォルトは跨がない。`du -x` とは逆の意味) |
 | `-m, --min <SIZE>` | SIZE 以上のエントリのみ表示 (例: `100MB`) |
 | `-M, --max <SIZE>` | SIZE 以下のエントリのみ表示 |
 | `--exclude PATTERN` | PATTERN に一致するエントリを除外 (繰り返し指定可、カンマ区切り可) |
@@ -101,6 +101,10 @@ sz -i /home/user
 `--exclude` と `--only` はどちらもカンマ区切りです。パターンは `--preset` が追加するものも含めて 32 個までで、超えるとエラーになります。パターン自体にカンマは含められません。
 
 `--compare`、`--save`、`--json`、`--csv`、`-i`、`--flat` は同時に指定できません。矛盾する組み合わせと、`--assert-max` / `--min` / `--max` の不正なサイズ、存在しない `--compare` のファイルは、走査の前にエラーになります。`--assert-max` はこれらの出力のいずれか一つと併用でき、上限以内ならその出力を行います。
+
+SIZE は整数と単位 `B`、`KB`、`MB`、`GB`、`TB` の組み合わせです。1 KB は 1024 バイトで、単位の大文字と小文字は区別しません。単位を省略するとバイトとして扱います。`1.5GB` のような小数と、`K` や `KiB` のような表記はエラーになります。
+
+`-d` と `-t` はツリー表示に効きます。`--flat` は `-t` だけを使います。`--json` と `--csv` はどちらも無視し、全ディレクトリを出力します。
 
 `--color=auto`（既定）は、標準出力が端末で `NO_COLOR` が未設定または空のときだけ、ディレクトリ名・サイズ・バーに色を付けます。パイプやリダイレクトでは色を付けません。`--color=always` は常に色を付け、`--color=never` は消し、空でない `NO_COLOR` は `auto` の色を消します。
 
@@ -144,7 +148,7 @@ sz -m 100MB /var
 # node_modules を除外
 sz --exclude node_modules ~/projects
 
-# 30 日以上更新がないファイルを表示
+# 配下のファイルが 30 日以上更新されていないディレクトリを表示
 sz --older 30d ~/Downloads
 
 # CI でサイズ上限チェック (超えたら exit 1)
@@ -163,6 +167,31 @@ sz --compare baseline.json /home/user
 # JSON で出力
 sz --json /var/log | jq '.entries[].name'
 ```
+
+JSON の構造は次のとおりです。`path` は `PATH` からの相対パス、`size` はバイト数、`percentage` はルートの合計サイズに対する割合です。`children` は `entries` と同じ形で入れ子になります。
+
+```json
+{
+  "root": "src",
+  "total_size": 483328,
+  "total_files": 24,
+  "total_dirs": 5,
+  "scan_time_ms": 0,
+  "entries": [
+    {
+      "name": "render",
+      "path": "render",
+      "size": 151552,
+      "percentage": 31.4,
+      "files": 5,
+      "dirs": 0,
+      "children": []
+    }
+  ]
+}
+```
+
+CSV の列は `path,size_bytes,files,dirs,percentage` です。CSV の `path` は `PATH` から始まります (例: `src/render`)。
 
 ## スクリーンショット
 
@@ -208,37 +237,73 @@ $ sz --flat -t 5 ~/projects/myapp/src
 |------|-----|
 | CPU | Apple M4 Max (16コア) |
 | RAM | 128 GB |
-| OS | macOS 15 (Sequoia) |
-| ビルド | `zig build -Doptimize=ReleaseFast` |
-| 計測ツール | [hyperfine](https://github.com/sharkdp/hyperfine) (warmup 2回, 5回計測) |
-| 指標 | 平均の実時間（wall clock）。CPU 時間は計測していない |
-| ワーカー数 | 記録当時の既定は CPU コア数。この 16 コアでは `-j` なしで 16 スレッド |
-
-> **Note**: 表は macOS 上の実時間で、CPU 時間は含まない。記録後に既定ワーカーを min(CPU コア数, 8) へ変えた。同じ 16 コアでは 8 スレッドになり、16 スレッドは 8 スレッドより CPU 時間も実時間も長い。表はその後取り直していない。Linux でもスキャナは同じだが、配布バイナリは macOS のみ。
+| OS | macOS 26.7 |
+| ビルド | `zig build -Doptimize=ReleaseFast` (Zig 0.15.2) |
+| 計測ツール | [hyperfine](https://github.com/sharkdp/hyperfine) 1.20.0 (warmup 3回, 20回計測) |
+| 指標 | 平均の実時間（wall clock）と CPU 時間（user + system） |
+| ワーカー数 | 既定は min(CPU コア数, 8)。この 16 コアでは `-j` なしで 8 スレッド |
+| 比較対象 | macOS 標準の `du`、gdu 5.34.4、dust 1.2.4、ncdu 2.9.2 (いずれも Homebrew 版) |
 
 ### 10 万ファイル (100,000 files)
 
-| ツール | 平均実時間 | sz との比 |
-|--------|-----------|----------|
-| **sz** | **82.6 ms** | **1.00x** |
-| du | 111.6 ms | 1.35x 遅い |
-| gdu | 111.8 ms | 1.35x 遅い |
-| dust | 115.4 ms | 1.40x 遅い |
-| ncdu | 187.3 ms | 2.27x 遅い |
+1,000 個のディレクトリに 1 KiB のファイルを 100 個ずつ置いたツリーを、ファイルキャッシュが効いた状態でスキャンした結果です。
+
+| ツール | 平均実時間 | CPU 時間 | sz との比 |
+|--------|-----------|---------|----------|
+| **sz** | **79.0 ± 4.3 ms** | **609 ms** | **1.00x** |
+| gdu | 93.2 ± 5.0 ms | 944 ms | 1.18x 遅い |
+| sz `-j 16` | 103.8 ± 8.0 ms | 1,323 ms | 1.31x 遅い |
+| du | 107.2 ± 1.9 ms | 107 ms | 1.36x 遅い |
+| dust | 111.0 ± 6.3 ms | 975 ms | 1.40x 遅い |
+| sz `-j 1` | 170.7 ± 6.1 ms | 169 ms | 2.16x 遅い |
+| ncdu | 185.9 ± 15.2 ms | 184 ms | 2.35x 遅い |
+
+sz は 8 スレッドで実時間を短縮しますが、CPU 時間は `du` の約 5.7 倍かかります。ワーカーを 1 つにすると `du` より遅くなります。16 スレッドは 8 スレッドより実時間も CPU 時間も長くなります。
+
+Linux でもスキャナは同じですが、Linux では計測していません。
+
+### 再現手順
+
+```sh
+# 1,000 ディレクトリ × 100 ファイル (各 1 KiB) を作成
+mkdir bench && cd bench
+python3 - <<'EOF'
+import os
+for i in range(1000):
+    d = f"d{i // 100:02d}/s{i:04d}"
+    os.makedirs(d)
+    for j in range(100):
+        with open(f"{d}/f{j:03d}.txt", "wb") as f:
+            f.write(b"x" * 1024)
+EOF
+cd ..
+
+# Homebrew 版 gdu のコマンド名は gdu-go
+hyperfine -N --warmup 3 --runs 20 \
+  'sz bench' \
+  'sz -j 16 bench' \
+  'sz -j 1 bench' \
+  '/usr/bin/du -sh bench' \
+  'gdu-go -n -p -c bench' \
+  'dust -P bench' \
+  'ncdu -0 -o /dev/null bench'
+```
 
 ## 他ツールとの比較
 
+macOS 上の Homebrew 版 (ncdu 2.9.2、dust 1.2.4、gdu 5.34.4) と比べた結果です。
+
 | 機能 | sz | du | ncdu | dust | gdu |
 |------|:--:|:--:|:----:|:----:|:---:|
-| 並列スキャン | ✅ | ❌ | ✅ | ✅ | ✅ |
+| 並列スキャン | ✅ | ❌ | ✅ (`-t` 指定時) | ✅ | ✅ |
 | TUI モード | ✅ | ❌ | ✅ | ❌ | ✅ |
-| JSON 出力 | ✅ | ❌ | ✅ | ❌ | ❌ |
+| JSON 出力 | ✅ | ❌ | ✅ | ✅ | ✅ |
 | CSV 出力 | ✅ | ❌ | ❌ | ❌ | ❌ |
 | スナップショット比較 | ✅ | ❌ | ❌ | ❌ | ❌ |
-| フィルタリング | ✅ | 限定的 | ❌ | 限定的 | ❌ |
+| フィルタリング | ✅ | 限定的 | 限定的 | ✅ | 限定的 |
 | 単一バイナリ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 依存なし | ✅ | ✅ | ❌ | ❌ | ❌ |
-| バイナリサイズ | **320 KB** | OS標準 | 432 KB | ~3 MB | ~10 MB |
+| 外部ライブラリ不要 | ✅ | ✅ | ❌ (ncurses, zstd) | ✅ | ✅ |
+| バイナリサイズ | **397 KB** | OS標準 | 385 KB | 2.3 MB | 19.6 MB |
 
 ## プラットフォームサポート
 
@@ -247,7 +312,7 @@ $ sz --flat -t 5 ~/projects/myapp/src
 | macOS Apple Silicon (arm64) | Homebrew と `sz-macos-arm64` | CI（macos-15）でテスト。リリースジョブでビルド |
 | macOS Intel (x86_64) | Homebrew と `sz-macos-x86_64` | リリースジョブが macos-15 上でクロスコンパイル |
 | Linux x86_64 | なし。ソースから `zig build` | CI（ubuntu-latest）で `zig build test` |
-| Linux aarch64 | なし | リリースと CI の対象外 |
+| Linux aarch64 | なし。ソースから `zig build` | リリースと CI の対象外。Ubuntu 24.04 のコンテナで手動確認 |
 
 Homebrew formula は macOS のみ。リリースに載るバイナリも macOS の 2 つだけ。
 
@@ -255,11 +320,11 @@ Homebrew formula は macOS のみ。リリースに載るバイナリも macOS �
 
 | ビルドモード | サイズ (macOS arm64) | サイズ (Linux aarch64) |
 |------------|-------------------|----------------------|
-| `ReleaseFast` | 320 KB | - |
-| `ReleaseSmall` | 217 KB | 153 KB |
-| `ReleaseSmall` + strip | 180 KB | - |
+| `ReleaseFast` | 397 KB | 3.8 MB (デバッグ情報を含む) |
+| `ReleaseSmall` | 261 KB | 197 KB |
+| `ReleaseSmall` + strip | 213 KB | - |
 
-macOS のバイナリは libSystem を動的リンクする。それ以外のライブラリはリンクしない。Linux でソースからビルドしたバイナリは静的リンクで、外部の libc には依存しない。表のサイズはいずれも 500 KB 以下。Linux 列は配布物ではなく、ソースビルドのサイズ例。
+macOS のバイナリは libSystem を動的リンクする。それ以外のライブラリはリンクしない。Linux でソースからビルドしたバイナリは静的リンクで、外部の libc には依存しない。Linux 列は配布物ではなく、ソースビルドのサイズ例。
 
 ## ライセンス
 
