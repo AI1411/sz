@@ -62,6 +62,8 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    cache_names: []const []const u8 = &.{},
+    ranking: ?*@import("ranking.zig").Ranking = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
     /// サイズ・件数・配下ファイルの更新時刻は親の合計に含めない。ファイル名は対象外。
     exclude_patterns: []const []const u8 = &.{},
@@ -89,6 +91,17 @@ fn directorySelectsAllFiles(ctx: *const WorkerContext, node: *const ScanNode) bo
     while (current) |dir_node| {
         if (pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, dir_node.name)) return true;
         current = dir_node.parent;
+    }
+    return false;
+}
+
+// キャッシュ外のリンクが先に inode を取得しないよう、集計対象を走査時に絞る。
+fn inCache(names: []const []const u8, node: *const ScanNode) bool {
+    var current: ?*const ScanNode = node;
+    while (current) |dir| : (current = dir.parent) {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, dir.name)) return true;
+        }
     }
     return false;
 }
@@ -280,14 +293,19 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
         recordScanError(ctx, node.path, name, err);
         return;
     };
+    const size: u64 = if (ctx.apparent)
+        unsignedStatInt(os_stat.size)
+    else if (os_stat.blocks > 0)
+        @as(u64, @intCast(os_stat.blocks)) * 512
+    else
+        0;
+    if (ctx.ranking) |ranking| {
+        if (directoryExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
+        // 順位はパス単位、容量の合計は inode 単位で判定する。
+        ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
+    }
     noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
-        const size: u64 = if (ctx.apparent)
-            unsignedStatInt(os_stat.size)
-        else if (os_stat.blocks > 0)
-            @as(u64, @intCast(os_stat.blocks)) * 512
-        else
-            0;
         node.addSize(size);
     }
     node.addFile();
@@ -406,6 +424,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
 
     // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
     const count_all_files = directorySelectsAllFiles(ctx, node);
+    const scan_files = ctx.cache_names.len == 0 or inCache(ctx.cache_names, node);
 
     var batch = DirBatch{};
     errdefer batch.abandon();
@@ -427,7 +446,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
 
         switch (kind) {
             .file => {
-                if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
+                if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
                 accountFile(ctx, dir, node, entry.name, false);
             },
             .sym_link => {
@@ -438,7 +457,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
                 };
                 switch (st.kind) {
                     .file => {
-                        if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
+                        if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
                         accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {

@@ -8,27 +8,64 @@ const size_fmt = @import("size_fmt");
 const snapshot_mod = @import("snapshot");
 const term_safe = @import("term_safe");
 
-/// 変化の種類
-const ChangeKind = enum {
-    increased,
-    decreased,
-    unchanged,
-    new,
-    deleted,
+const Growth = struct {
+    path: []const u8,
+    size: u64,
+    delta: u64,
+
+    fn descending(_: void, a: Growth, b: Growth) bool {
+        if (a.delta != b.delta) return a.delta > b.delta;
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
 };
 
-/// 比較結果の1行分
-const CompareRow = struct {
-    name: []const u8,
-    current_size: u64,
-    prev_size: u64,
-    kind: ChangeKind,
-};
+pub fn renderGrowth(writer: anytype, allocator: std.mem.Allocator, current: *const types.DirEntry, snap: *const snapshot_mod.Snapshot) !void {
+    var rows: std.ArrayList(Growth) = .{};
+    defer {
+        for (rows.items) |row| allocator.free(row.path);
+        rows.deinit(allocator);
+    }
+    // ルート直下のファイルは子ディレクトリの差分に現れない。
+    var direct = current.total_size;
+    for (current.children) |child| direct -|= child.total_size;
+    var old_direct = snap.total_size;
+    for (snap.entries) |entry| old_direct -|= entry.size;
+    if (direct > old_direct) {
+        const path = try allocator.dupe(u8, "./ (direct files)");
+        errdefer allocator.free(path);
+        try rows.append(allocator, .{ .path = path, .size = direct, .delta = direct - old_direct });
+    }
+    try collectGrowth(allocator, &rows, current.children, snap.entries, "");
+    std.mem.sort(Growth, rows.items, {}, Growth.descending);
+    try writer.print("Total growth: +{d} bytes\n", .{current.total_size -| snap.total_size});
+    if (rows.items.len > 0) try writer.writeAll("  CHANGE      SIZE        DIFF        NAME\n");
+    for (rows.items) |row| try writeMarked(writer, "GROWTH", row.size, row.delta, row.path);
+}
+
+fn collectGrowth(allocator: std.mem.Allocator, rows: *std.ArrayList(Growth), children: []const types.DirEntry, previous: []const snapshot_mod.SnapshotEntry, prefix: []const u8) !void {
+    var index = std.StringHashMap(snapshot_mod.SnapshotEntry).init(allocator);
+    defer index.deinit();
+    for (previous) |entry| try index.put(entry.path, entry);
+    for (children) |*child| {
+        const name = child.nameSlice();
+        const prev = index.get(name);
+        const delta = child.total_size -| if (prev) |entry| entry.size else 0;
+        if (delta == 0 and child.children.len == 0) continue;
+        const path = try joinDisplay(allocator, prefix, name);
+        var retained = false;
+        defer if (!retained) allocator.free(path);
+        if (delta > 0) {
+            try rows.append(allocator, .{ .path = path, .size = child.total_size, .delta = delta });
+            retained = true;
+        }
+        try collectGrowth(allocator, rows, child.children, if (prev) |entry| entry.children else &.{}, path);
+    }
+}
 
 /// 差分サイズを "+1.2 MB" / "-500 KB" 形式の文字列として buf に書き込む。
 /// 戻り値は buf のスライス。
-fn fmtDiff(buf: []u8, diff: i64) []const u8 {
-    const abs: u64 = if (diff >= 0) @intCast(diff) else @intCast(-diff);
+fn fmtDiff(buf: []u8, diff: i128) []const u8 {
+    const abs: u64 = @intCast(@abs(diff));
     var abs_buf: [16]u8 = undefined;
     const abs_str = size_fmt.fmt(&abs_buf, abs);
     const sign: u8 = if (diff >= 0) '+' else '-';
@@ -36,9 +73,9 @@ fn fmtDiff(buf: []u8, diff: i64) []const u8 {
 }
 
 /// 変化率を "+34.2%" / "-15.0%" 形式の文字列として buf に書き込む。
-fn fmtPct(buf: []u8, diff: i64, prev: u64) []const u8 {
+fn fmtPct(buf: []u8, diff: i128, prev: u64) []const u8 {
     if (prev == 0) return std.fmt.bufPrint(buf, "N/A", .{}) catch "N/A";
-    const pct = @as(f64, @floatFromInt(@as(i64, @intCast(if (diff >= 0) diff else -diff)))) /
+    const pct = @as(f64, @floatFromInt(@abs(diff))) /
         @as(f64, @floatFromInt(prev)) * 100.0;
     const sign: u8 = if (diff >= 0) '+' else '-';
     return std.fmt.bufPrint(buf, "{c}{d:.1}%", .{ sign, pct }) catch buf[0..0];
@@ -56,8 +93,8 @@ pub fn render(
     var root_size_buf: [16]u8 = undefined;
     const root_size_str = size_fmt.fmt(&root_size_buf, current.total_size);
 
-    const total_diff: i64 = @as(i64, @intCast(current.total_size)) -
-        @as(i64, @intCast(snap.total_size));
+    const total_diff: i128 = @as(i128, @intCast(current.total_size)) -
+        @as(i128, @intCast(snap.total_size));
     var diff_buf: [32]u8 = undefined;
     const diff_str = fmtDiff(&diff_buf, total_diff);
 
@@ -113,7 +150,7 @@ fn renderLevel(
         if (seen.contains(entry.path)) continue;
         const display = try joinDisplay(allocator, prefix, entry.path);
         defer allocator.free(display);
-        const del_diff: i64 = -@as(i64, @intCast(entry.size));
+        const del_diff: i128 = -@as(i128, @intCast(entry.size));
         var del_diff_buf: [32]u8 = undefined;
         const del_diff_str = fmtDiff(&del_diff_buf, del_diff);
         try writeRow(writer, "DELETED", "---", del_diff_str, display);
@@ -128,7 +165,7 @@ fn joinDisplay(allocator: std.mem.Allocator, prefix: []const u8, name: []const u
 fn writeSizeChange(writer: anytype, name: []const u8, current_size: u64, prev_size: u64) !void {
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, current_size);
-    const diff: i64 = @as(i64, @intCast(current_size)) - @as(i64, @intCast(prev_size));
+    const diff: i128 = @as(i128, @intCast(current_size)) - @as(i128, @intCast(prev_size));
     var diff_row_buf: [32]u8 = undefined;
     const diff_row_str = fmtDiff(&diff_row_buf, diff);
 
@@ -142,7 +179,7 @@ fn writeSizeChange(writer: anytype, name: []const u8, current_size: u64, prev_si
     try writeRow(writer, pct_str, size_str, diff_row_str, name);
 }
 
-fn writeMarked(writer: anytype, label: []const u8, size: u64, diff: i64, name: []const u8) !void {
+fn writeMarked(writer: anytype, label: []const u8, size: u64, diff: i128, name: []const u8) !void {
     var size_buf: [16]u8 = undefined;
     const size_str = size_fmt.fmt(&size_buf, size);
     var diff_buf: [32]u8 = undefined;

@@ -1,0 +1,134 @@
+const std = @import("std");
+const exe = @import("build_options").sz_exe;
+const expect = std.testing.expect;
+
+fn run(allocator: std.mem.Allocator, dir: std.fs.Dir, args: []const []const u8, expected: u8) ![]const u8 {
+    const argv = try allocator.alloc([]const u8, args.len + 2);
+    argv[0] = try std.fs.cwd().realpathAlloc(allocator, exe);
+    argv[1] = "--apparent";
+    @memcpy(argv[2..], args);
+    const result = try std.process.Child.run(.{ .allocator = allocator, .argv = argv, .cwd_dir = dir });
+    errdefer std.debug.print("{s}\n{s}\n", .{ result.stderr, result.stdout });
+    try std.testing.expectEqual(expected, result.term.Exited);
+    return result.stdout;
+}
+
+fn contains(output: []const u8, value: []const u8) bool {
+    return std.mem.indexOf(u8, output, value) != null;
+}
+
+fn before(output: []const u8, first: []const u8, second: []const u8) !void {
+    const a = std.mem.indexOf(u8, output, first) orelse return error.MissingFirst;
+    const b = std.mem.indexOf(u8, output, second) orelse return error.MissingSecond;
+    try expect(a < b);
+}
+
+test "growth limit uses net bytes, allows equality and shrinkage, sorts by change" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try tmp.dir.makePath("dist/large");
+    try tmp.dir.writeFile(.{ .sub_path = "dist/large/file", .data = "12345678" });
+    _ = try run(alloc, tmp.dir, &.{ "--save", "base.json", "dist" }, 0);
+    try tmp.dir.writeFile(.{ .sub_path = "dist/large/file", .data = "123456789" });
+    try tmp.dir.makePath("dist/new/nested");
+    try tmp.dir.writeFile(.{ .sub_path = "dist/new/nested/file", .data = "abc" });
+    const out = try run(alloc, tmp.dir, &.{ "--compare", "base.json", "--assert-growth", "3B", "dist" }, 1);
+    try expect(contains(out, "Total growth: +4 bytes"));
+    try before(out, "new/nested", "large");
+    _ = try run(alloc, tmp.dir, &.{ "--compare=base.json", "--assert-growth=4", "dist" }, 0);
+    try tmp.dir.deleteTree("dist/large");
+    _ = try run(alloc, tmp.dir, &.{ "--compare=base.json", "--assert-growth=0", "dist" }, 0);
+}
+
+test "file ranking applies file filters before global top and breaks ties by path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("sub");
+    try tmp.dir.writeFile(.{ .sub_path = "sub/b.log", .data = "abc" });
+    try tmp.dir.writeFile(.{ .sub_path = "a.log", .data = "xyz" });
+    try tmp.dir.writeFile(.{ .sub_path = "c.log", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "big.log", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "sub/z.LOG", .data = "1234" });
+    try tmp.dir.writeFile(.{ .sub_path = "sub/hide.txt", .data = "1234" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--files", "-t2", "--only=*.log", "--max=4", "--assert-max=13" }, 0);
+    try before(out, "/sub/z.LOG", "/a.log");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\n"));
+    _ = try run(arena.allocator(), tmp.dir, &.{ "--files", "-t1", "--assert-max=4" }, 1);
+}
+
+test "cache groups aggregate across projects and stop at the outermost cache" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("a/node_modules/target");
+    try tmp.dir.makePath("b/node_modules");
+    try tmp.dir.makeDir(".zig-cache");
+    try tmp.dir.writeFile(.{ .sub_path = "a/node_modules/target/f", .data = "1234" });
+    try tmp.dir.writeFile(.{ .sub_path = "b/node_modules/f", .data = "12" });
+    try tmp.dir.writeFile(.{ .sub_path = ".zig-cache/f", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "other", .data = "12345" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "cache", "--assert-max=9" }, 0);
+    try before(out, "node_modules", ".zig-cache");
+    try expect(!contains(out, "target"));
+    try expect(contains(out, "6 B"));
+    try expect(contains(out, "50.0%"));
+}
+
+test "multiple paths are independent and use a common scale including empty directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("root/sub");
+    try tmp.dir.makeDir("-empty");
+    try tmp.dir.writeFile(.{ .sub_path = "root/sub/f", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "root/f", .data = "abc" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "root/sub", "root", "--", "-empty" }, 0);
+    try before(out, "100.0%  root\n", "50.0%  root/sub\n");
+    try expect(contains(out, "0.0%  -empty"));
+    _ = try run(arena.allocator(), tmp.dir, &.{ "root", "missing" }, 1);
+}
+
+test "growth report identifies files at the scan root" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("dist");
+    _ = try run(arena.allocator(), tmp.dir, &.{ "--save=base.json", "dist" }, 0);
+    try tmp.dir.writeFile(.{ .sub_path = "dist/app", .data = "abcd" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--compare=base.json", "--assert-growth=0", "dist" }, 1);
+    try expect(contains(out, "+4 B  ./ (direct files)"));
+}
+
+test "cache totals include a file linked outside the cache" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("target");
+    try tmp.dir.writeFile(.{ .sub_path = "outside", .data = "abcd" });
+    try std.posix.linkat(tmp.dir.fd, "outside", tmp.dir.fd, "target/inside", 0);
+    const out = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--group-by=cache" }, 0);
+    try expect(contains(out, "4 B"));
+    _ = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--group-by=cache", "--assert-max=3" }, 1);
+}
+
+test "ranking considers every linked path while the limit counts an inode once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("a");
+    try tmp.dir.writeFile(.{ .sub_path = "z", .data = "abcd" });
+    try tmp.dir.writeFile(.{ .sub_path = "b", .data = "abcd" });
+    try std.posix.linkat(tmp.dir.fd, "z", tmp.dir.fd, "a/link", 0);
+    const out = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--files", "-t1", "--assert-max=8" }, 0);
+    try expect(contains(out, "/a/link"));
+}
