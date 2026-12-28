@@ -35,31 +35,11 @@ pub fn renderGrowth(writer: anytype, allocator: std.mem.Allocator, current: *con
         errdefer allocator.free(path);
         try rows.append(allocator, .{ .path = path, .size = direct, .delta = direct - old_direct });
     }
-    try collectGrowth(allocator, &rows, current.children, snap.entries, "");
+    try compareLevel(writer, allocator, &rows, current.children, snap.entries, "");
     std.mem.sort(Growth, rows.items, {}, Growth.descending);
     try writer.print("Total growth: +{d} bytes\n", .{current.total_size -| snap.total_size});
     if (rows.items.len > 0) try writer.writeAll("  CHANGE      SIZE        DIFF        NAME\n");
     for (rows.items) |row| try writeMarked(writer, "GROWTH", row.size, row.delta, row.path);
-}
-
-fn collectGrowth(allocator: std.mem.Allocator, rows: *std.ArrayList(Growth), children: []const types.DirEntry, previous: []const snapshot_mod.SnapshotEntry, prefix: []const u8) !void {
-    var index = std.StringHashMap(snapshot_mod.SnapshotEntry).init(allocator);
-    defer index.deinit();
-    for (previous) |entry| try index.put(entry.path, entry);
-    for (children) |*child| {
-        const name = child.nameSlice();
-        const prev = index.get(name);
-        const delta = child.total_size -| if (prev) |entry| entry.size else 0;
-        if (delta == 0 and child.children.len == 0) continue;
-        const path = try joinDisplay(allocator, prefix, name);
-        var retained = false;
-        defer if (!retained) allocator.free(path);
-        if (delta > 0) {
-            try rows.append(allocator, .{ .path = path, .size = child.total_size, .delta = delta });
-            retained = true;
-        }
-        try collectGrowth(allocator, rows, child.children, if (prev) |entry| entry.children else &.{}, path);
-    }
 }
 
 /// 差分サイズを "+1.2 MB" / "-500 KB" 形式の文字列として buf に書き込む。
@@ -109,45 +89,52 @@ pub fn render(
     try writer.writeAll("  CHANGE      SIZE        DIFF        NAME\n");
     try writer.writeAll("  ─────────────────────────────────────────────────────\n");
 
-    try renderLevel(writer, allocator, current.children, snap.entries, "");
+    try compareLevel(writer, allocator, null, current.children, snap.entries, "");
 }
 
-fn renderLevel(
+fn compareLevel(
     writer: anytype,
     allocator: std.mem.Allocator,
+    growth: ?*std.ArrayList(Growth),
     children: []const types.DirEntry,
     snap_entries: []const snapshot_mod.SnapshotEntry,
     prefix: []const u8,
 ) !void {
-    var snap_index = std.StringHashMap(usize).init(allocator);
-    defer snap_index.deinit();
-    for (snap_entries, 0..) |entry, i| {
-        try snap_index.put(entry.path, i);
-    }
-
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
+    var unmatched = std.StringHashMap(*const snapshot_mod.SnapshotEntry).init(allocator);
+    defer unmatched.deinit();
+    for (snap_entries) |*entry| try unmatched.put(entry.path, entry);
 
     for (children) |*child| {
         const name = child.nameSlice();
-        try seen.put(name, {});
-        const display = try joinDisplay(allocator, prefix, name);
-        defer allocator.free(display);
+        const previous = if (unmatched.fetchRemove(name)) |match| match.value else null;
+        const delta = child.total_size -| if (previous) |entry| entry.size else 0;
+        if (growth != null and delta == 0 and child.children.len == 0) continue;
 
-        if (snap_index.get(name)) |idx| {
-            const prev = snap_entries[idx];
-            try writeSizeChange(writer, display, child.total_size, prev.size);
-            if (child.children.len > 0 or prev.children.len > 0) {
-                try renderLevel(writer, allocator, child.children, prev.children, display);
+        const display = try joinDisplay(allocator, prefix, name);
+        var retained = false;
+        defer if (!retained) allocator.free(display);
+        if (growth) |rows| {
+            if (delta > 0) {
+                try rows.append(allocator, .{ .path = display, .size = child.total_size, .delta = delta });
+                retained = true;
             }
+        } else if (previous) |entry| {
+            try writeSizeChange(writer, display, child.total_size, entry.size);
         } else {
-            // このノードごと新しい。子孫のサイズは total に含まれる。
-            try writeMarked(writer, "NEW", child.total_size, @intCast(child.total_size), display);
+            // 通常比較では新規ディレクトリの子孫をまとめて表示する。
+            try writeMarked(writer, "NEW", child.total_size, child.total_size, display);
+            continue;
+        }
+
+        const old_children = if (previous) |entry| entry.children else &.{};
+        if (child.children.len > 0 or (growth == null and old_children.len > 0)) {
+            try compareLevel(writer, allocator, growth, child.children, old_children, display);
         }
     }
 
+    if (growth != null) return;
     for (snap_entries) |entry| {
-        if (seen.contains(entry.path)) continue;
+        if (!unmatched.contains(entry.path)) continue;
         const display = try joinDisplay(allocator, prefix, entry.path);
         defer allocator.free(display);
         const del_diff: i128 = -@as(i128, @intCast(entry.size));
