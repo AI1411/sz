@@ -301,12 +301,11 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
         0;
     if (ctx.ranking) |ranking| {
         if (directoryExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
+        // 順位はパス単位、容量の合計は inode 単位で判定する。
+        ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
     }
     noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
-        if (ctx.ranking) |ranking| {
-            ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
-        }
         node.addSize(size);
     }
     node.addFile();

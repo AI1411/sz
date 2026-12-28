@@ -119,3 +119,16 @@ test "cache totals include a file linked outside the cache" {
     try expect(contains(out, "4 B"));
     _ = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--group-by=cache", "--assert-max=3" }, 1);
 }
+
+test "ranking considers every linked path while the limit counts an inode once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("a");
+    try tmp.dir.writeFile(.{ .sub_path = "z", .data = "abcd" });
+    try tmp.dir.writeFile(.{ .sub_path = "b", .data = "abcd" });
+    try std.posix.linkat(tmp.dir.fd, "z", tmp.dir.fd, "a/link", 0);
+    const out = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--files", "-t1", "--assert-max=8" }, 0);
+    try expect(contains(out, "/a/link"));
+}
