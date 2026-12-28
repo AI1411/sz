@@ -14,10 +14,23 @@ const Paths = struct {
     len: usize = 0,
 };
 
+pub const Output = union(enum) {
+    tree,
+    quiet,
+    compare: []const u8,
+    save: []const u8,
+    json,
+    csv,
+    interactive,
+    flat,
+    files,
+    cache,
+    multiple,
+};
+
 pub const Args = struct {
     paths: Paths = .{},
-    files: bool = false,
-    cache: bool = false,
+    output: Output,
     growth_limit: ?u64 = null,
     path: []const u8,
     depth: u32,
@@ -26,36 +39,26 @@ pub const Args = struct {
     jobs: ?u32,
     help: bool,
     version: bool,
-    /// --flat: フラット表示モード
-    flat: bool,
     /// --follow-links: シンボリックリンクを追跡
     follow_links: bool,
     /// --cross-mount: マウントポイントを越える
     cross_mount: bool,
+    min_size: ?u64,
+    max_size: ?u64,
     /// --min: 最小サイズ文字列（例: "100MB"）。null = フィルタなし
     min_size_str: ?[]const u8,
     /// --max: 最大サイズ文字列
     max_size_str: ?[]const u8,
     /// --preset
     preset: ?Preset,
-    /// --json: JSON 形式で stdout へ出力
-    json: bool,
-    /// --csv: CSV 形式で stdout へ出力
-    csv: bool,
-    /// --save <path>: スキャン結果を JSON スナップショットとして保存
-    save_path: ?[]const u8,
     /// --apparent: 見かけのサイズ (st_size) を使用する（デフォルト: ディスク使用量）
     apparent: bool,
     /// --older <Nd>: 配下ファイルの最大更新時刻が N 日より前のエントリのみ表示（例: "30d"）
     older_str: ?[]const u8,
     /// --assert-max <SIZE>: 指定サイズを超えた場合は exit 1 を返す
-    assert_max_str: ?[]const u8,
-    /// --compare <path>: 保存済みスナップショットと比較表示
-    compare_path: ?[]const u8,
+    assert_max: ?u64,
     /// -1, --one-level: 1階層のみ表示（du -sh * 相当、--depth 1 と同等）
     one_level: bool,
-    /// -i, --interactive: TUIモードで起動
-    interactive: bool,
     /// --color: auto（既定）は端末かつ NO_COLOR が無効なときだけ色を付ける
     color: ansi.ColorChoice,
     /// --exclude パターンバッファ
@@ -417,53 +420,43 @@ const Parser = struct {
 
     fn toArgs(self: Parser) !Args {
         // --help / --version は他の指定を見ずに表示する。
-        if (!self.help and !self.version) {
-            if (self.growth_limit != null and self.compare_path == null) {
-                std.debug.print("error: --assert-growth requires --compare\n", .{});
-                return error.InvalidArgument;
-            }
-            try rejectExclusiveOutputs(&.{
-                .{ .name = "--compare", .selected = self.compare_path != null },
-                .{ .name = "--save", .selected = self.save_path != null },
-                .{ .name = "--json", .selected = self.json },
-                .{ .name = "--csv", .selected = self.csv },
-                .{ .name = "--interactive", .selected = self.interactive },
-                .{ .name = "--flat", .selected = self.flat },
-                .{ .name = "--files", .selected = self.files },
-                .{ .name = "--group-by", .selected = self.cache },
-                .{ .name = "multiple paths", .selected = self.paths.len > 1 },
-            });
-            if (self.min_size_str) |s| try requireSize(s);
-            if (self.max_size_str) |s| try requireSize(s);
-            if (self.assert_max_str) |s| try requireSize(s);
+        const validate = !self.help and !self.version;
+        if (validate and self.growth_limit != null and self.compare_path == null) {
+            std.debug.print("error: --assert-growth requires --compare\n", .{});
+            return error.InvalidArgument;
         }
 
         return Args{
             .path = self.path,
             .paths = self.paths,
-            .files = self.files,
-            .cache = self.cache,
+            .output = if (validate) try resolveOutput(&.{
+                .{ .name = "--compare", .mode = if (self.compare_path) |path| .{ .compare = path } else null },
+                .{ .name = "--save", .mode = if (self.save_path) |path| .{ .save = path } else null },
+                .{ .name = "--json", .mode = if (self.json) .json else null },
+                .{ .name = "--csv", .mode = if (self.csv) .csv else null },
+                .{ .name = "--interactive", .mode = if (self.interactive) .interactive else null },
+                .{ .name = "--flat", .mode = if (self.flat) .flat else null },
+                .{ .name = "--files", .mode = if (self.files) .files else null },
+                .{ .name = "--group-by", .mode = if (self.cache) .cache else null },
+                .{ .name = "multiple paths", .mode = if (self.paths.len > 1) .multiple else null },
+            }, if (self.assert_max_str != null) .quiet else .tree) else .tree,
+            .min_size = if (validate) try parseSize(self.min_size_str) else null,
+            .max_size = if (validate) try parseSize(self.max_size_str) else null,
+            .assert_max = if (validate) try parseSize(self.assert_max_str) else null,
             .growth_limit = self.growth_limit,
             .depth = self.depth,
             .top = self.top,
             .jobs = self.jobs,
             .help = self.help,
             .version = self.version,
-            .flat = self.flat,
             .follow_links = self.follow_links,
             .cross_mount = self.cross_mount,
             .min_size_str = self.min_size_str,
             .max_size_str = self.max_size_str,
             .preset = self.preset,
-            .json = self.json,
-            .csv = self.csv,
-            .save_path = self.save_path,
             .apparent = self.apparent,
             .older_str = self.older_str,
-            .assert_max_str = self.assert_max_str,
-            .compare_path = self.compare_path,
             .one_level = self.one_level,
-            .interactive = self.interactive,
             .color = self.color,
             .exclude_buf = self.exclude_buf,
             .exclude_count = self.exclude_count,
@@ -537,17 +530,12 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
     if (result.max_size_str) |s| {
         result.max_size_str = try allocator.dupe(u8, s);
     }
-    if (result.save_path) |s| {
-        result.save_path = try allocator.dupe(u8, s);
+    switch (result.output) {
+        .save, .compare => |*path| path.* = try allocator.dupe(u8, path.*),
+        else => {},
     }
     if (result.older_str) |s| {
         result.older_str = try allocator.dupe(u8, s);
-    }
-    if (result.assert_max_str) |s| {
-        result.assert_max_str = try allocator.dupe(u8, s);
-    }
-    if (result.compare_path) |s| {
-        result.compare_path = try allocator.dupe(u8, s);
     }
     return result;
 }
@@ -557,37 +545,34 @@ pub fn parseSlice(argv: []const []const u8) !Args {
     return parseCore(argv);
 }
 
-/// 同時に指定できない出力。先に書かれた分岐だけが実行され、残りは捨てられていた。
-const ExclusiveOutput = struct {
+const OutputChoice = struct {
     name: []const u8,
-    selected: bool,
+    mode: ?Output,
 };
 
-fn rejectExclusiveOutputs(choices: []const ExclusiveOutput) !void {
-    var chosen: [9][]const u8 = undefined;
+fn resolveOutput(choices: []const OutputChoice, fallback: Output) !Output {
+    var selected = fallback;
     var count: usize = 0;
     for (choices) |choice| {
-        if (!choice.selected) continue;
-        chosen[count] = choice.name;
+        selected = choice.mode orelse continue;
         count += 1;
     }
-    if (count < 2) return;
+    if (count < 2) return selected;
 
-    std.debug.print("error: {s}", .{chosen[0]});
-    for (chosen[1..count], 0..) |name, index| {
-        const last = index + 2 == count;
-        if (count == 2 or last) {
-            std.debug.print(" and {s}", .{name});
-        } else {
-            std.debug.print(", {s}", .{name});
-        }
+    std.debug.print("error: ", .{});
+    for (choices) |choice| {
+        if (choice.mode == null) continue;
+        count -= 1;
+        std.debug.print("{s}", .{choice.name});
+        if (count > 0) std.debug.print("{s}", .{if (count == 1) " and " else ", "});
     }
     std.debug.print(" cannot be used together\n", .{});
     return error.InvalidArgument;
 }
 
-fn requireSize(value: []const u8) !void {
-    _ = size_fmt.parse(value) catch {
+fn parseSize(raw: ?[]const u8) !?u64 {
+    const value = raw orelse return null;
+    return size_fmt.parse(value) catch {
         std.debug.print("error: invalid size value '{s}'\n", .{value});
         return error.InvalidArgument;
     };
@@ -610,21 +595,16 @@ test "default args" {
     try std.testing.expectEqual(@as(u32, 3), parsed.depth);
     try std.testing.expectEqual(@as(u32, 10), parsed.top);
     try std.testing.expect(parsed.jobs == null);
-    try std.testing.expect(!parsed.flat);
+    try std.testing.expect(parsed.output == .tree);
     try std.testing.expect(!parsed.follow_links);
     try std.testing.expect(!parsed.cross_mount);
     try std.testing.expect(parsed.min_size_str == null);
     try std.testing.expect(parsed.max_size_str == null);
     try std.testing.expect(parsed.preset == null);
-    try std.testing.expect(!parsed.json);
-    try std.testing.expect(!parsed.csv);
-    try std.testing.expect(parsed.save_path == null);
     try std.testing.expect(!parsed.apparent);
     try std.testing.expect(parsed.older_str == null);
-    try std.testing.expect(parsed.assert_max_str == null);
-    try std.testing.expect(parsed.compare_path == null);
+    try std.testing.expect(parsed.assert_max == null);
     try std.testing.expect(!parsed.one_level);
-    try std.testing.expect(!parsed.interactive);
     try std.testing.expectEqual(ansi.ColorChoice.auto, parsed.color);
     try std.testing.expectEqual(@as(u8, 0), parsed.exclude_count);
     try std.testing.expectEqual(@as(u8, 0), parsed.only_count);
@@ -677,7 +657,7 @@ test "parse -j above the cap is clamped" {
 
 test "parse --flat" {
     const parsed = try parseSlice(&.{"--flat"});
-    try std.testing.expect(parsed.flat);
+    try std.testing.expect(parsed.output == .flat);
 }
 
 test "parse --follow-links" {
@@ -804,19 +784,17 @@ test "default args: help and version are false" {
 
 test "parse --json sets json flag" {
     const parsed = try parseSlice(&.{"--json"});
-    try std.testing.expect(parsed.json);
-    try std.testing.expect(!parsed.csv);
+    try std.testing.expect(parsed.output == .json);
 }
 
 test "parse --csv sets csv flag" {
     const parsed = try parseSlice(&.{"--csv"});
-    try std.testing.expect(parsed.csv);
-    try std.testing.expect(!parsed.json);
+    try std.testing.expect(parsed.output == .csv);
 }
 
 test "parse --save sets save_path" {
     const parsed = try parseSlice(&.{ "--save", "snapshot.json" });
-    try std.testing.expectEqualStrings("snapshot.json", parsed.save_path.?);
+    try std.testing.expectEqualStrings("snapshot.json", parsed.output.save);
 }
 
 test "parse --save missing path returns error" {
@@ -837,9 +815,9 @@ test "parse --older missing value returns error" {
     try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--older"}));
 }
 
-test "parse --assert-max sets assert_max_str" {
+test "parse --assert-max sets assert_max" {
     const parsed = try parseSlice(&.{ "--assert-max", "500MB" });
-    try std.testing.expectEqualStrings("500MB", parsed.assert_max_str.?);
+    try std.testing.expectEqual(@as(?u64, 500 << 20), parsed.assert_max);
 }
 
 test "parse --assert-max missing value returns error" {
@@ -848,7 +826,7 @@ test "parse --assert-max missing value returns error" {
 
 test "parse --compare sets compare_path" {
     const parsed = try parseSlice(&.{ "--compare", "snap.json" });
-    try std.testing.expectEqualStrings("snap.json", parsed.compare_path.?);
+    try std.testing.expectEqualStrings("snap.json", parsed.output.compare);
 }
 
 test "parse --compare missing path returns error" {
@@ -867,12 +845,12 @@ test "parse --one-level sets one_level flag" {
 
 test "parse -i sets interactive flag" {
     const parsed = try parseSlice(&.{"-i"});
-    try std.testing.expect(parsed.interactive);
+    try std.testing.expect(parsed.output == .interactive);
 }
 
 test "parse --interactive sets interactive flag" {
     const parsed = try parseSlice(&.{"--interactive"});
-    try std.testing.expect(parsed.interactive);
+    try std.testing.expect(parsed.output == .interactive);
 }
 
 fn expectOutputConflict(argv: []const []const u8) !void {
@@ -904,24 +882,23 @@ test "exclusive output options are rejected" {
 // Issue #100: --assert-max は出力オプションと併用できる。
 test "assert-max combines with one output option" {
     const json = try parseSlice(&.{ "--assert-max", "1TB", "--json" });
-    try std.testing.expectEqualStrings("1TB", json.assert_max_str.?);
-    try std.testing.expect(json.json);
-    try std.testing.expect(!json.csv);
+    try std.testing.expectEqual(@as(?u64, 1 << 40), json.assert_max);
+    try std.testing.expect(json.output == .json);
 
     const flat = try parseSlice(&.{ "--assert-max", "500MB", "--flat" });
-    try std.testing.expect(flat.flat);
-    try std.testing.expectEqualStrings("500MB", flat.assert_max_str.?);
+    try std.testing.expect(flat.output == .flat);
+    try std.testing.expectEqual(@as(?u64, 500 << 20), flat.assert_max);
 
     const compared = try parseSlice(&.{ "--assert-max", "1KB", "--compare", "snap.json" });
-    try std.testing.expectEqualStrings("snap.json", compared.compare_path.?);
-    try std.testing.expectEqualStrings("1KB", compared.assert_max_str.?);
+    try std.testing.expectEqualStrings("snap.json", compared.output.compare);
+    try std.testing.expectEqual(@as(?u64, 1 << 10), compared.assert_max);
 
     const saved = try parseSlice(&.{ "--save", "out.json", "--assert-max", "2KB" });
-    try std.testing.expectEqualStrings("out.json", saved.save_path.?);
+    try std.testing.expectEqualStrings("out.json", saved.output.save);
 
     const interactive = try parseSlice(&.{ "--assert-max", "1KB", "-i" });
-    try std.testing.expect(interactive.interactive);
-    try std.testing.expect(interactive.assert_max_str != null);
+    try std.testing.expect(interactive.output == .interactive);
+    try std.testing.expect(interactive.assert_max != null);
 }
 
 // Issue #100: サイズ文字列はスキャン前、つまり解析の時点で不正なら拒否する。
@@ -1039,8 +1016,8 @@ test "equals form for strings, presets, and clamped jobs" {
     try std.testing.expectEqualStrings("*.png", parsed.onlyPatterns()[1]);
     try std.testing.expectEqual(Preset.media, parsed.preset.?);
     try std.testing.expectEqualStrings("30d", parsed.older_str.?);
-    try std.testing.expectEqualStrings("1KB", parsed.assert_max_str.?);
-    try std.testing.expectEqualStrings("out.json", parsed.save_path.?);
+    try std.testing.expectEqual(@as(?u64, 1 << 10), parsed.assert_max);
+    try std.testing.expectEqualStrings("out.json", parsed.output.save);
 
     const jobs = try parseSlice(&.{"--jobs=200000"});
     try std.testing.expectEqual(jobs_limit.clampJobs(200000), jobs.jobs.?);
@@ -1112,4 +1089,13 @@ test "pattern count above the limit is an error" {
         argv[n * 2 + 1] = "x";
     }
     try std.testing.expectError(error.InvalidArgument, parseSlice(&argv));
+}
+
+test "parse resolves quiet mode and preserves snapshot size labels" {
+    const parsed = try parseSlice(&.{ "--min=1kb", "--max=2MB", "--assert-max=4MB" });
+    try std.testing.expect(parsed.output == .quiet);
+    try std.testing.expectEqual(@as(?u64, 1024), parsed.min_size);
+    try std.testing.expectEqual(@as(?u64, 2097152), parsed.max_size);
+    try std.testing.expectEqualStrings("1kb", parsed.min_size_str.?);
+    try std.testing.expectEqualStrings("2MB", parsed.max_size_str.?);
 }

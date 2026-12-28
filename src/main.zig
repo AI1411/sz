@@ -158,19 +158,6 @@ fn run() !void {
         error.InvalidArgument => std.process.exit(1),
     };
 
-    // --min / --max をパース
-    const min_size: ?u64 = if (parsed.min_size_str) |s| size_fmt.parse(s) catch blk: {
-        std.debug.print("error: invalid size value '{s}'\n", .{s});
-        std.process.exit(1);
-        break :blk null;
-    } else null;
-
-    const max_size: ?u64 = if (parsed.max_size_str) |s| size_fmt.parse(s) catch blk: {
-        std.debug.print("error: invalid size value '{s}'\n", .{s});
-        std.process.exit(1);
-        break :blk null;
-    } else null;
-
     // --older の日数をパース
     const older_days: ?u32 = if (parsed.older_str) |s| age_filter.parseDays(s) catch blk: {
         std.debug.print("error: invalid older value '{s}' (expected e.g. 30d)\n", .{s});
@@ -180,21 +167,22 @@ fn run() !void {
 
     // TUI は端末が無いと raw モードに入れない。走査してから tcgetattr が落ちると
     // `error: Unexpected` になるので、スキャンの前に断る。
-    if (launchesTui(&parsed) and !tui.terminalAvailable()) {
+    if (parsed.output == .interactive and !tui.terminalAvailable()) {
         std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
         std.process.exit(1);
     }
 
     // --compare のファイルは走査が終わってからではなく、ここで開けることを確認する。
-    if (parsed.compare_path) |cp| {
+    if (parsed.output == .compare) {
+        const cp = parsed.output.compare;
         args_mod.ensureCompareFile(cp) catch |err| {
             reportLabeled("sz: failed to load snapshot '", cp, err);
             std.process.exit(1);
         };
     }
 
-    const filters = Filters{ .min = min_size, .max = max_size, .days = older_days };
-    if (parsed.paths.len > 1) {
+    const filters = Filters{ .min = parsed.min_size, .max = parsed.max_size, .days = older_days };
+    if (parsed.output == .multiple) {
         const rows = try allocator.alloc(ranking_mod.Row, parsed.paths.len);
         var incomplete = false;
         for (parsed.paths.items[0..parsed.paths.len], rows) |path, *row| {
@@ -212,136 +200,99 @@ fn run() !void {
 
     var ranking = ranking_mod.Ranking{
         .limit = parsed.top,
-        .min = min_size orelse 0,
-        .max = max_size orelse std.math.maxInt(u64),
+        .min = parsed.min_size orelse 0,
+        .max = parsed.max_size orelse std.math.maxInt(u64),
         .older_than = if (older_days) |days| std.time.timestamp() - @as(i64, days) * 86400 else null,
     };
     defer ranking.deinit();
-    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.files) &ranking else null);
+    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.output == .files) &ranking else null);
     var filtered_root = scan.result.root;
     const result = scan.result;
     const elapsed_ms = scan.elapsed_ms;
-    if (parsed.cache) {
-        var caches = reports.Caches{};
-        caches.collect(&filtered_root);
-        checkLimit(&parsed, caches.total);
-        try reports.render(caches.rows[0..caches.len], ansi.colorEnabled(parsed.color));
-        exitIfScanIncomplete(result);
-        return;
-    }
-    checkLimit(&parsed, filtered_root.total_size);
-    if (parsed.files) {
-        try reports.render(ranking.heap.items, ansi.colorEnabled(parsed.color));
-        exitIfScanIncomplete(result);
-        return;
-    }
-    if (parsed.assert_max_str != null and !hasOutputBesidesAssert(&parsed)) {
-        exitIfScanIncomplete(result);
-        return;
-    }
-
-    // --compare: スナップショットと比較表示
-    if (parsed.compare_path) |cp| {
-        const snap = snapshot.load(allocator, cp) catch |err| {
-            reportLabeled("sz: failed to load snapshot '", cp, err);
-            std.process.exit(1);
-        };
-        const abs_path = resolveAbsolute(allocator, parsed.path);
-        var warnings: std.ArrayList(u8) = .{};
-        defer warnings.deinit(allocator);
-        try snapshot.writeAssumptionWarnings(
-            warnings.writer(allocator),
-            &snap,
-            parsed.path,
-            abs_path,
-            currentScanOptions(&parsed),
-        );
-        if (warnings.items.len > 0) {
-            std.debug.print("{s}", .{warnings.items});
-        }
-
-        var stdout_buffer: [8192]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
-        if (parsed.growth_limit) |limit| {
-            const growth = filtered_root.total_size -| snap.total_size;
-            if (growth > limit) {
-                try compare_render.renderGrowth(&stdout_writer.interface, allocator, &filtered_root, &snap);
-                try stdout_writer.interface.flush();
-                std.debug.print("error: growth {d} bytes exceeds limit {d} bytes\n", .{ growth, limit });
-                std.process.exit(1);
-            }
-        }
-        try compare_render.render(&stdout_writer.interface, allocator, &filtered_root, &snap);
-        try stdout_writer.interface.flush();
-        exitIfScanIncomplete(result);
-        return;
-    }
-
-    // --save: JSON スナップショットをファイルに保存
-    if (parsed.save_path) |sp| {
-        try snapshot.save(allocator, &filtered_root, parsed.path, elapsed_ms, sp, .{
-            .version = snapshot.schema_version,
-            .absolute_path = resolveAbsolute(allocator, parsed.path),
-            .created_at_ms = std.time.milliTimestamp(),
-            .options = currentScanOptions(&parsed),
-        });
-        exitIfScanIncomplete(result);
-        return;
-    }
-
-    // --json: JSON 形式で stdout へ出力
-    if (parsed.json) {
-        var stdout_buffer: [8192]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
-        try json_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
-            .root_path = parsed.path,
-            .scan_time_ms = elapsed_ms,
-        });
-        try stdout_writer.interface.flush();
-        exitIfScanIncomplete(result);
-        return;
-    }
-
-    // --csv: CSV 形式で stdout へ出力
-    if (parsed.csv) {
-        var stdout_buffer: [8192]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
-        try csv_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
-            .root_path = parsed.path,
-        });
-        try stdout_writer.interface.flush();
-        exitIfScanIncomplete(result);
-        return;
-    }
-
-    // -i / --interactive: TUIモード
-    if (parsed.interactive) {
-        tui.run(allocator, &filtered_root, parsed.path) catch |err| switch (err) {
-            error.NotATerminal => {
-                std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
-                std.process.exit(1);
-            },
-            else => return err,
-        };
-        exitIfScanIncomplete(result);
-        return;
-    }
+    var caches = reports.Caches{};
+    if (parsed.output == .cache) caches.collect(&filtered_root);
+    checkLimit(&parsed, if (parsed.output == .cache) caches.total else filtered_root.total_size);
 
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
     const use_color = ansi.colorEnabled(parsed.color);
-    if (parsed.flat) {
-        try flat.render(&stdout_writer.interface, allocator, &filtered_root, .{
-            .top = parsed.top,
-            .color = use_color,
-        }, elapsed_ms);
-    } else {
-        try tree.render(&stdout_writer.interface, &filtered_root, .{
-            .depth = parsed.depth,
-            .top = parsed.top,
-            .color = use_color,
-            .bar_width = 20,
-        }, elapsed_ms);
+    switch (parsed.output) {
+        .multiple => unreachable,
+        .quiet => {},
+        .cache => try reports.render(caches.rows[0..caches.len], use_color),
+        .files => try reports.render(ranking.heap.items, use_color),
+        .compare => |cp| {
+            const snap = snapshot.load(allocator, cp) catch |err| {
+                reportLabeled("sz: failed to load snapshot '", cp, err);
+                std.process.exit(1);
+            };
+            const abs_path = resolveAbsolute(allocator, parsed.path);
+            var warnings: std.ArrayList(u8) = .{};
+            defer warnings.deinit(allocator);
+            try snapshot.writeAssumptionWarnings(
+                warnings.writer(allocator),
+                &snap,
+                parsed.path,
+                abs_path,
+                currentScanOptions(&parsed),
+            );
+            if (warnings.items.len > 0) {
+                std.debug.print("{s}", .{warnings.items});
+            }
+
+            if (parsed.growth_limit) |limit| {
+                const growth = filtered_root.total_size -| snap.total_size;
+                if (growth > limit) {
+                    try compare_render.renderGrowth(&stdout_writer.interface, allocator, &filtered_root, &snap);
+                    try stdout_writer.interface.flush();
+                    std.debug.print("error: growth {d} bytes exceeds limit {d} bytes\n", .{ growth, limit });
+                    std.process.exit(1);
+                }
+            }
+            try compare_render.render(&stdout_writer.interface, allocator, &filtered_root, &snap);
+        },
+        .save => |sp| {
+            try snapshot.save(allocator, &filtered_root, parsed.path, elapsed_ms, sp, .{
+                .version = snapshot.schema_version,
+                .absolute_path = resolveAbsolute(allocator, parsed.path),
+                .created_at_ms = std.time.milliTimestamp(),
+                .options = currentScanOptions(&parsed),
+            });
+        },
+        .json => {
+            try json_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
+                .root_path = parsed.path,
+                .scan_time_ms = elapsed_ms,
+            });
+        },
+        .csv => {
+            try csv_export.render(&stdout_writer.interface, allocator, &filtered_root, .{
+                .root_path = parsed.path,
+            });
+        },
+        .interactive => {
+            tui.run(allocator, &filtered_root, parsed.path) catch |err| switch (err) {
+                error.NotATerminal => {
+                    std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
+                    std.process.exit(1);
+                },
+                else => return err,
+            };
+        },
+        .flat => {
+            try flat.render(&stdout_writer.interface, allocator, &filtered_root, .{
+                .top = parsed.top,
+                .color = use_color,
+            }, elapsed_ms);
+        },
+        .tree => {
+            try tree.render(&stdout_writer.interface, &filtered_root, .{
+                .depth = parsed.depth,
+                .top = parsed.top,
+                .color = use_color,
+                .bar_width = 20,
+            }, elapsed_ms);
+        },
     }
     try stdout_writer.interface.flush();
     exitIfScanIncomplete(result);
@@ -358,7 +309,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .ranking = ranking,
-        .cache_names = if (parsed.cache) &reports.cache_names else &.{},
+        .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
@@ -400,7 +351,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
 
     // フィルタリングされた DirEntry ツリーを構築する。
     // TUI の削除成功時に、この木のサイズと件数を書き換える。
-    if (!parsed.files) result.root = try tree_filter.filterTree(
+    if (parsed.output != .files) result.root = try tree_filter.filterTree(
         allocator,
         &result.root,
         parsed.excludePatterns(),
@@ -416,11 +367,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
 
 fn checkLimit(parsed: *const args_mod.Args, total: u64) void {
     // --assert-max: フィルタ後の合計が閾値を超えた場合は exit 1
-    if (parsed.assert_max_str) |ams| {
-        const assert_max = size_fmt.parse(ams) catch {
-            std.debug.print("error: invalid size value '{s}'\n", .{ams});
-            std.process.exit(1);
-        };
+    if (parsed.assert_max) |assert_max| {
         if (total > assert_max) {
             var actual_buf: [16]u8 = undefined;
             var limit_buf: [16]u8 = undefined;
@@ -435,20 +382,6 @@ fn checkLimit(parsed: *const args_mod.Args, total: u64) void {
 
 fn scanIsIncomplete(result: types.ScanResult) bool {
     return result.perm_errors > 0 or result.skip_errors > 0;
-}
-
-/// `-i` は他の出力と同時に指定できない。併用できる `--assert-max` があっても TUI は起動する。
-fn launchesTui(parsed: *const args_mod.Args) bool {
-    return parsed.interactive;
-}
-
-fn hasOutputBesidesAssert(parsed: *const args_mod.Args) bool {
-    return parsed.compare_path != null or
-        parsed.save_path != null or
-        parsed.json or
-        parsed.csv or
-        parsed.interactive or
-        parsed.flat;
 }
 
 fn exitIfScanIncomplete(result: types.ScanResult) void {
