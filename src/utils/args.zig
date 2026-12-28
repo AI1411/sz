@@ -9,7 +9,16 @@ pub const Preset = preset_mod.Preset;
 /// --exclude / --only に指定できる最大パターン数。超えたらエラーにする。
 pub const MAX_PATTERNS: usize = 32;
 
+const Paths = struct {
+    items: [64][]const u8 = undefined,
+    len: usize = 0,
+};
+
 pub const Args = struct {
+    paths: Paths = .{},
+    files: bool = false,
+    cache: bool = false,
+    growth_limit: ?u64 = null,
     path: []const u8,
     depth: u32,
     top: u32,
@@ -133,7 +142,10 @@ fn rejectDuplicate(option: []const u8) !void {
 
 const Parser = struct {
     path: []const u8 = default_path,
-    path_set: bool = false,
+    paths: Paths = .{},
+    files: bool = false,
+    cache: bool = false,
+    growth_limit: ?u64 = null,
     depth: u32 = default_depth,
     depth_set: bool = false,
     top: u32 = default_top,
@@ -164,12 +176,13 @@ const Parser = struct {
     only_count: u8 = 0,
 
     fn takePath(self: *Parser, arg: []const u8) !void {
-        if (self.path_set) {
-            std.debug.print("error: too many path arguments\n", .{});
+        if (self.paths.len == self.paths.items.len) {
+            std.debug.print("error: too many path arguments (maximum 64)\n", .{});
             return error.InvalidArgument;
         }
-        self.path = arg;
-        self.path_set = true;
+        if (self.paths.len == 0) self.path = arg;
+        self.paths.items[self.paths.len] = arg;
+        self.paths.len += 1;
     }
 
     fn takeDepth(self: *Parser, argv: []const []const u8, index: *usize, option: []const u8, inline_value: ?[]const u8) !void {
@@ -361,6 +374,23 @@ const Parser = struct {
             try self.takeOlder(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--assert-max")) {
             try self.takeAssertMax(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--files")) {
+            try takeFlag(name, inline_value, &self.files);
+        } else if (std.mem.eql(u8, name, "--group-by")) {
+            if (self.cache) return rejectDuplicate(name);
+            const group = try optionValue(argv, index, name, inline_value, "group name");
+            if (!std.mem.eql(u8, group, "cache")) {
+                std.debug.print("error: --group-by expects cache\n", .{});
+                return error.InvalidArgument;
+            }
+            self.cache = true;
+        } else if (std.mem.eql(u8, name, "--assert-growth")) {
+            if (self.growth_limit != null) return rejectDuplicate(name);
+            const value = try optionValue(argv, index, name, inline_value, "size argument");
+            self.growth_limit = size_fmt.parse(value) catch {
+                std.debug.print("error: invalid growth limit '{s}'\n", .{value});
+                return error.InvalidArgument;
+            };
         } else if (std.mem.eql(u8, name, "--compare")) {
             try self.takeCompare(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--one-level")) {
@@ -388,6 +418,10 @@ const Parser = struct {
     fn toArgs(self: Parser) !Args {
         // --help / --version は他の指定を見ずに表示する。
         if (!self.help and !self.version) {
+            if (self.growth_limit != null and self.compare_path == null) {
+                std.debug.print("error: --assert-growth requires --compare\n", .{});
+                return error.InvalidArgument;
+            }
             try rejectExclusiveOutputs(&.{
                 .{ .name = "--compare", .selected = self.compare_path != null },
                 .{ .name = "--save", .selected = self.save_path != null },
@@ -395,6 +429,9 @@ const Parser = struct {
                 .{ .name = "--csv", .selected = self.csv },
                 .{ .name = "--interactive", .selected = self.interactive },
                 .{ .name = "--flat", .selected = self.flat },
+                .{ .name = "--files", .selected = self.files },
+                .{ .name = "--group-by", .selected = self.cache },
+                .{ .name = "multiple paths", .selected = self.paths.len > 1 },
             });
             if (self.min_size_str) |s| try requireSize(s);
             if (self.max_size_str) |s| try requireSize(s);
@@ -403,6 +440,10 @@ const Parser = struct {
 
         return Args{
             .path = self.path,
+            .paths = self.paths,
+            .files = self.files,
+            .cache = self.cache,
+            .growth_limit = self.growth_limit,
             .depth = self.depth,
             .top = self.top,
             .jobs = self.jobs,
@@ -456,7 +497,7 @@ fn parseCore(argv: []const []const u8) !Args {
             try parser.parseLong(argv, &i, arg);
             continue;
         }
-        if (arg[0] == '-') {
+        if (arg.len > 0 and arg[0] == '-') {
             try parser.parseShorts(argv, &i, arg);
             continue;
         }
@@ -480,7 +521,10 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
     var result = try parseCore(rest);
 
     // argv は defer で解放されるので、借用スライスをすべて複製する
-    result.path = try allocator.dupe(u8, result.path);
+    for (result.paths.items[0..result.paths.len]) |*path| {
+        path.* = try allocator.dupe(u8, path.*);
+    }
+    if (result.paths.len > 0) result.path = result.paths.items[0];
     for (0..result.exclude_count) |k| {
         result.exclude_buf[k] = try allocator.dupe(u8, result.exclude_buf[k]);
     }
@@ -520,7 +564,7 @@ const ExclusiveOutput = struct {
 };
 
 fn rejectExclusiveOutputs(choices: []const ExclusiveOutput) !void {
-    var chosen: [6][]const u8 = undefined;
+    var chosen: [9][]const u8 = undefined;
     var count: usize = 0;
     for (choices) |choice| {
         if (!choice.selected) continue;
@@ -720,8 +764,16 @@ test "non-numeric top returns error" {
     try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--top", "xyz" }));
 }
 
-test "too many path arguments returns error" {
-    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "/tmp", "/var" }));
+test "multiple paths with options and report conflicts" {
+    const paths = try parseSlice(&.{ "/tmp", "--apparent", "/var" });
+    try std.testing.expectEqualStrings("/var", paths.paths.items[1]);
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--json", "/tmp", "/var" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--files", "--group-by=cache" }));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--group-by=other"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{"--assert-growth=1MB"}));
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--compare=x", "--assert-growth=no" }));
+    const many = [_][]const u8{"."} ** 65;
+    try std.testing.expectError(error.InvalidArgument, parseSlice(&many));
 }
 
 test "parse --help sets help flag" {
@@ -955,7 +1007,7 @@ test "tokens after -- are paths" {
 
     const dash = try parseSlice(&.{ "--", "-" });
     try std.testing.expectEqualStrings("-", dash.path);
-    try std.testing.expectError(error.InvalidArgument, parseSlice(&.{ "--", "-dir", "extra" }));
+    try std.testing.expectEqualStrings("extra", (try parseSlice(&.{ "--", "-dir", "extra" })).paths.items[1]);
 }
 
 test "a lone dash is an unknown option" {

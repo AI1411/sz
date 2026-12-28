@@ -210,6 +210,7 @@ pub fn build(b: *std.Build) void {
         "tests/interactive_tty_test.zig",
         "tests/access_error_test.zig",
         "tests/option_conflict_test.zig",
+        "tests/reports_test.zig",
         "tests/color_output_test.zig",
     }, &.{}, cli_options);
 

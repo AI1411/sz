@@ -62,6 +62,7 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    ranking: ?*@import("ranking.zig").Ranking = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
     /// サイズ・件数・配下ファイルの更新時刻は親の合計に含めない。ファイル名は対象外。
     exclude_patterns: []const []const u8 = &.{},
@@ -280,14 +281,20 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
         recordScanError(ctx, node.path, name, err);
         return;
     };
+    const size: u64 = if (ctx.apparent)
+        unsignedStatInt(os_stat.size)
+    else if (os_stat.blocks > 0)
+        @as(u64, @intCast(os_stat.blocks)) * 512
+    else
+        0;
+    if (ctx.ranking) |ranking| {
+        if (directoryExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
+    }
     noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
-        const size: u64 = if (ctx.apparent)
-            unsignedStatInt(os_stat.size)
-        else if (os_stat.blocks > 0)
-            @as(u64, @intCast(os_stat.blocks)) * 512
-        else
-            0;
+        if (ctx.ranking) |ranking| {
+            ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
+        }
         node.addSize(size);
     }
     node.addFile();

@@ -1,6 +1,8 @@
 const std = @import("std");
 const args_mod = @import("utils/args.zig");
 const scanner = @import("scanner/parallel.zig");
+const reports = @import("render/reports.zig");
+const ranking_mod = @import("scanner/ranking.zig");
 const tree = @import("render/tree.zig");
 const flat = @import("render/flat.zig");
 const compare_render = @import("render/compare.zig");
@@ -30,15 +32,18 @@ const help_text =
     \\sz - directory size visualizer
     \\
     \\USAGE:
-    \\  sz [OPTIONS] [PATH]
+    \\  sz [OPTIONS] [PATH ...]
     \\
     \\ARGS:
-    \\  PATH  Directory to scan (default: current directory)
+    \\  PATH  Directories to scan (default: current directory, max 64)
     \\
     \\OPTIONS:
     \\  -d, --depth <N>        Max display depth (default: 3)
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
+    \\      --files            Largest files across all directories (-t N)
+    \\      --group-by cache   Sum development caches by directory name
+    \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
     \\  -L, --follow-links     Follow symbolic links
     \\  -x, --cross-mount      Cross mount point boundaries
@@ -59,7 +64,7 @@ const help_text =
     \\      --color <WHEN>     Color output: auto, always, or never (default: auto)
     \\  -h, --help             Show this help message
     \\  -V, --version          Show version
-    \\      --                 End options; the next argument is PATH
+    \\      --                 End options; remaining arguments are paths
     \\
     \\  --name=value and attached short values (-d2) are accepted. Short flags
     \\  combine (-Lx). A lone -- ends options, so PATH may start with '-'.
@@ -68,6 +73,7 @@ const help_text =
     \\  cannot contain a comma. An option that takes one value cannot be repeated.
     \\
     \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
+    \\  --files, --group-by cache and multiple paths are also exclusive outputs.
     \\  --assert-max may be combined with one of those outputs.
     \\  --color=auto colors directory names, sizes, and bars when stdout is a
     \\  terminal and NO_COLOR is unset or empty. --color=always forces color.
@@ -85,7 +91,7 @@ const help_text =
     \\EXIT STATUS:
     \\  0  The scan finished, or help or version was printed
     \\  1  Usage was invalid, a path could not be accessed, the scan was incomplete,
-    \\     or --assert-max was exceeded
+    \\     or --assert-max or --assert-growth was exceeded
     \\
 ;
 
@@ -187,85 +193,51 @@ fn run() !void {
         };
     }
 
-    const start_ms = std.time.milliTimestamp();
-    // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
-    const result = scanner.scan(allocator, parsed.path, .{
-        .follow_symlinks = parsed.follow_links,
-        .cross_mount = parsed.cross_mount,
-        .jobs = parsed.jobs,
-        .apparent = parsed.apparent,
-        .only_patterns = parsed.onlyPatterns(),
-        .exclude_patterns = parsed.excludePatterns(),
-    }) catch |err| switch (err) {
-        // スレッド起動失敗は scan 側が理由付きで出している。
-        error.WorkerStartFailed => std.process.exit(1),
-        else => {
-            if (error_text.isPathError(err)) {
-                reportCannotAccess(parsed.path, err);
-                std.process.exit(1);
-            }
-            return err;
-        },
+    const filters = Filters{ .min = min_size, .max = max_size, .days = older_days };
+    if (parsed.paths.len > 1) {
+        const rows = try allocator.alloc(ranking_mod.Row, parsed.paths.len);
+        var incomplete = false;
+        for (parsed.paths.items[0..parsed.paths.len], rows) |path, *row| {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const scan = try scanPath(scratch.allocator(), &parsed, path, filters, null);
+            row.* = .{ .path = path, .size = scan.result.root.total_size };
+            incomplete = incomplete or scanIsIncomplete(scan.result);
+            checkLimit(&parsed, row.size);
+        }
+        try reports.render(rows, ansi.colorEnabled(parsed.color));
+        if (incomplete) std.process.exit(1);
+        return;
+    }
+
+    var ranking = ranking_mod.Ranking{
+        .limit = parsed.top,
+        .min = min_size orelse 0,
+        .max = max_size orelse std.math.maxInt(u64),
+        .older_than = if (older_days) |days| std.time.timestamp() - @as(i64, days) * 86400 else null,
     };
-    const elapsed_ms = std.time.milliTimestamp() - start_ms;
-
-    // 権限エラーと、それ以外で読み取れなかったパスのサマリーを stderr に出す。
-    if (result.perm_errors > 0) {
-        std.debug.print(
-            "sz: {d} {s} could not be accessed (permission denied)\n",
-            .{
-                result.perm_errors,
-                if (result.perm_errors == 1) "directory" else "directories",
-            },
-        );
+    defer ranking.deinit();
+    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.files) &ranking else null);
+    var filtered_root = scan.result.root;
+    const result = scan.result;
+    const elapsed_ms = scan.elapsed_ms;
+    if (parsed.cache) {
+        var caches = reports.Caches{};
+        caches.collect(&filtered_root);
+        checkLimit(&parsed, caches.total);
+        try reports.render(caches.rows[0..caches.len], ansi.colorEnabled(parsed.color));
+        exitIfScanIncomplete(result);
+        return;
     }
-    if (result.skip_errors > 0) {
-        std.debug.print(
-            "sz: {d} {s} skipped due to errors\n",
-            .{
-                result.skip_errors,
-                if (result.skip_errors == 1) "path" else "paths",
-            },
-        );
+    checkLimit(&parsed, filtered_root.total_size);
+    if (parsed.files) {
+        try reports.render(ranking.heap.items, ansi.colorEnabled(parsed.color));
+        exitIfScanIncomplete(result);
+        return;
     }
-
-    // 現在時刻 (--older フィルタ用)
-    const now_sec: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
-
-    // フィルタリングされた DirEntry ツリーを構築する。
-    // TUI の削除成功時に、この木のサイズと件数を書き換える。
-    var filtered_root = try tree_filter.filterTree(
-        allocator,
-        &result.root,
-        parsed.excludePatterns(),
-        parsed.onlyPatterns(),
-        min_size,
-        max_size,
-        older_days,
-        now_sec,
-    );
-
-    // --assert-max: フィルタ後の合計が閾値を超えた場合は exit 1
-    if (parsed.assert_max_str) |ams| {
-        const assert_max = size_fmt.parse(ams) catch {
-            std.debug.print("error: invalid size value '{s}'\n", .{ams});
-            std.process.exit(1);
-        };
-        if (filtered_root.total_size > assert_max) {
-            var actual_buf: [16]u8 = undefined;
-            var limit_buf: [16]u8 = undefined;
-            std.debug.print("error: size {s} exceeds limit {s}\n", .{
-                size_fmt.fmt(&actual_buf, filtered_root.total_size),
-                size_fmt.fmt(&limit_buf, assert_max),
-            });
-            std.process.exit(1);
-        }
-        // 上限だけの指定は、成功してもツリーを出さない。
-        // 他の出力が一緒にあるときは、上限以内ならその出力へ進む。
-        if (!hasOutputBesidesAssert(&parsed)) {
-            exitIfScanIncomplete(result);
-            return;
-        }
+    if (parsed.assert_max_str != null and !hasOutputBesidesAssert(&parsed)) {
+        exitIfScanIncomplete(result);
+        return;
     }
 
     // --compare: スナップショットと比較表示
@@ -290,6 +262,15 @@ fn run() !void {
 
         var stdout_buffer: [8192]u8 = undefined;
         var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
+        if (parsed.growth_limit) |limit| {
+            const growth = filtered_root.total_size -| snap.total_size;
+            if (growth > limit) {
+                try compare_render.renderGrowth(&stdout_writer.interface, allocator, &filtered_root, &snap);
+                try stdout_writer.interface.flush();
+                std.debug.print("error: growth {d} bytes exceeds limit {d} bytes\n", .{ growth, limit });
+                std.process.exit(1);
+            }
+        }
         try compare_render.render(&stdout_writer.interface, allocator, &filtered_root, &snap);
         try stdout_writer.interface.flush();
         exitIfScanIncomplete(result);
@@ -364,6 +345,91 @@ fn run() !void {
     }
     try stdout_writer.interface.flush();
     exitIfScanIncomplete(result);
+}
+
+const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
+const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
+
+fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, ranking: ?*ranking_mod.Ranking) !Scan {
+    const start_ms = std.time.milliTimestamp();
+    // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
+    var result = scanner.scan(allocator, path, .{
+        .follow_symlinks = parsed.follow_links,
+        .cross_mount = parsed.cross_mount,
+        .jobs = parsed.jobs,
+        .ranking = ranking,
+        .apparent = parsed.apparent,
+        .only_patterns = parsed.onlyPatterns(),
+        .exclude_patterns = parsed.excludePatterns(),
+    }) catch |err| switch (err) {
+        // スレッド起動失敗は scan 側が理由付きで出している。
+        error.WorkerStartFailed => std.process.exit(1),
+        else => {
+            if (error_text.isPathError(err)) {
+                reportCannotAccess(path, err);
+                std.process.exit(1);
+            }
+            return err;
+        },
+    };
+    const elapsed_ms = std.time.milliTimestamp() - start_ms;
+
+    // 権限エラーと、それ以外で読み取れなかったパスのサマリーを stderr に出す。
+    if (result.perm_errors > 0) {
+        std.debug.print(
+            "sz: {d} {s} could not be accessed (permission denied)\n",
+            .{
+                result.perm_errors,
+                if (result.perm_errors == 1) "directory" else "directories",
+            },
+        );
+    }
+    if (result.skip_errors > 0) {
+        std.debug.print(
+            "sz: {d} {s} skipped due to errors\n",
+            .{
+                result.skip_errors,
+                if (result.skip_errors == 1) "path" else "paths",
+            },
+        );
+    }
+
+    // 現在時刻 (--older フィルタ用)
+    const now_sec: i64 = @divTrunc(std.time.milliTimestamp(), 1000);
+
+    // フィルタリングされた DirEntry ツリーを構築する。
+    // TUI の削除成功時に、この木のサイズと件数を書き換える。
+    if (!parsed.files) result.root = try tree_filter.filterTree(
+        allocator,
+        &result.root,
+        parsed.excludePatterns(),
+        parsed.onlyPatterns(),
+        filters.min,
+        filters.max,
+        filters.days,
+        now_sec,
+    );
+
+    return .{ .result = result, .elapsed_ms = elapsed_ms };
+}
+
+fn checkLimit(parsed: *const args_mod.Args, total: u64) void {
+    // --assert-max: フィルタ後の合計が閾値を超えた場合は exit 1
+    if (parsed.assert_max_str) |ams| {
+        const assert_max = size_fmt.parse(ams) catch {
+            std.debug.print("error: invalid size value '{s}'\n", .{ams});
+            std.process.exit(1);
+        };
+        if (total > assert_max) {
+            var actual_buf: [16]u8 = undefined;
+            var limit_buf: [16]u8 = undefined;
+            std.debug.print("error: size {s} exceeds limit {s}\n", .{
+                size_fmt.fmt(&actual_buf, total),
+                size_fmt.fmt(&limit_buf, assert_max),
+            });
+            std.process.exit(1);
+        }
+    }
 }
 
 fn scanIsIncomplete(result: types.ScanResult) bool {
