@@ -25,6 +25,16 @@ pub fn renderGrowth(writer: anytype, allocator: std.mem.Allocator, current: *con
         for (rows.items) |row| allocator.free(row.path);
         rows.deinit(allocator);
     }
+    // ルート直下のファイルは子ディレクトリの差分に現れない。
+    var direct = current.total_size;
+    for (current.children) |child| direct -|= child.total_size;
+    var old_direct = snap.total_size;
+    for (snap.entries) |entry| old_direct -|= entry.size;
+    if (direct > old_direct) {
+        const path = try allocator.dupe(u8, "./ (direct files)");
+        errdefer allocator.free(path);
+        try rows.append(allocator, .{ .path = path, .size = direct, .delta = direct - old_direct });
+    }
     try collectGrowth(allocator, &rows, current.children, snap.entries, "");
     std.mem.sort(Growth, rows.items, {}, Growth.descending);
     try writer.print("Total growth: +{d} bytes\n", .{current.total_size -| snap.total_size});

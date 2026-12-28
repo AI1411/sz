@@ -94,3 +94,15 @@ test "multiple paths are independent and use a common scale including empty dire
     try expect(contains(out, "0.0%  -empty"));
     _ = try run(arena.allocator(), tmp.dir, &.{ "root", "missing" }, 1);
 }
+
+test "growth report identifies files at the scan root" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("dist");
+    _ = try run(arena.allocator(), tmp.dir, &.{ "--save=base.json", "dist" }, 0);
+    try tmp.dir.writeFile(.{ .sub_path = "dist/app", .data = "abcd" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--compare=base.json", "--assert-growth=0", "dist" }, 1);
+    try expect(contains(out, "+4 B  ./ (direct files)"));
+}
