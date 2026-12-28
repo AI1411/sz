@@ -62,6 +62,7 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    cache_names: []const []const u8 = &.{},
     ranking: ?*@import("ranking.zig").Ranking = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
     /// サイズ・件数・配下ファイルの更新時刻は親の合計に含めない。ファイル名は対象外。
@@ -90,6 +91,17 @@ fn directorySelectsAllFiles(ctx: *const WorkerContext, node: *const ScanNode) bo
     while (current) |dir_node| {
         if (pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, dir_node.name)) return true;
         current = dir_node.parent;
+    }
+    return false;
+}
+
+// キャッシュ外のリンクが先に inode を取得しないよう、集計対象を走査時に絞る。
+fn inCache(names: []const []const u8, node: *const ScanNode) bool {
+    var current: ?*const ScanNode = node;
+    while (current) |dir| : (current = dir.parent) {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, dir.name)) return true;
+        }
     }
     return false;
 }
@@ -413,6 +425,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
 
     // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
     const count_all_files = directorySelectsAllFiles(ctx, node);
+    const scan_files = ctx.cache_names.len == 0 or inCache(ctx.cache_names, node);
 
     var batch = DirBatch{};
     errdefer batch.abandon();
@@ -434,7 +447,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
 
         switch (kind) {
             .file => {
-                if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
+                if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
                 accountFile(ctx, dir, node, entry.name, false);
             },
             .sym_link => {
@@ -445,7 +458,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
                 };
                 switch (st.kind) {
                     .file => {
-                        if (!count_all_files and !fileMatchesOnly(ctx, entry.name)) continue;
+                        if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
                         accountFile(ctx, dir, node, entry.name, true);
                     },
                     .directory => {

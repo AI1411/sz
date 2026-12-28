@@ -5,7 +5,7 @@ const size_fmt = @import("size_fmt");
 const term_safe = @import("term_safe");
 const Row = @import("../scanner/ranking.zig").Row;
 
-const cache_names = [_][]const u8{
+pub const cache_names = [_][]const u8{
     "node_modules", ".zig-cache", "zig-cache", "target", "__pycache__", ".next", ".gradle",
 };
 

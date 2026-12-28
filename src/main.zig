@@ -358,6 +358,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .ranking = ranking,
+        .cache_names = if (parsed.cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),

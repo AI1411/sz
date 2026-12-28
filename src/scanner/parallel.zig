@@ -24,6 +24,7 @@ pub const ScanOptions = struct {
     /// --only / media / logs。空なら全ファイルを集計する。
     /// ファイル名は大文字小文字を区別しない。ディレクトリ名が一致したときは中身を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    cache_names: []const []const u8 = &.{},
     ranking: ?*@import("ranking.zig").Ranking = null,
     /// --exclude / --preset dev。一致したディレクトリは走査しない。
     /// そのサイズ・件数・配下ファイルの更新時刻は合計に含めない。
@@ -191,6 +192,7 @@ pub fn scan(
         .apparent = options.apparent,
         .only_patterns = options.only_patterns,
         .ranking = options.ranking,
+        .cache_names = options.cache_names,
         .exclude_patterns = options.exclude_patterns,
         .hardlinks = &hardlinks,
         .visited = &visited,
