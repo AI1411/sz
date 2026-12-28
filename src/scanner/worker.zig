@@ -106,13 +106,20 @@ fn inCache(names: []const []const u8, node: *const ScanNode) bool {
     return false;
 }
 
-fn fileMatchesOnly(ctx: *const WorkerContext, name: []const u8) bool {
-    return pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, name);
-}
+const FileSelection = enum {
+    skip,
+    all,
+    matching,
 
-/// ディレクトリ名が --exclude に一致するか。ファイルには適用しない。
+    fn forDirectory(ctx: *const WorkerContext, node: *const ScanNode) FileSelection {
+        if (ctx.cache_names.len != 0 and !inCache(ctx.cache_names, node)) return .skip;
+        return if (directorySelectsAllFiles(ctx, node)) .all else .matching;
+    }
+};
+
+/// --exclude はディレクトリと --files の順位候補に適用する。
 /// filterTree と同じく大文字小文字を区別する。
-fn directoryExcluded(ctx: *const WorkerContext, name: []const u8) bool {
+fn nameExcluded(ctx: *const WorkerContext, name: []const u8) bool {
     return ctx.exclude_patterns.len > 0 and pattern_filter.matchAny(ctx.exclude_patterns, name);
 }
 
@@ -287,7 +294,12 @@ fn recordScanError(ctx: *WorkerContext, dir_path: []const u8, child: ?[]const u8
     }
 }
 
-fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []const u8, follow: bool) void {
+fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []const u8, follow: bool) void {
+    switch (selection) {
+        .skip => return,
+        .matching => if (!pattern_filter.matchAnyIgnoreCase(ctx.only_patterns, name)) return,
+        .all => {},
+    }
     const flags: u32 = if (follow) 0 else posix.AT.SYMLINK_NOFOLLOW;
     const os_stat = posix.fstatat(dir.fd, name, flags) catch |err| {
         recordScanError(ctx, node.path, name, err);
@@ -300,7 +312,7 @@ fn accountFile(ctx: *WorkerContext, dir: std.fs.Dir, node: *ScanNode, name: []co
     else
         0;
     if (ctx.ranking) |ranking| {
-        if (directoryExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
+        if (nameExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
         // 順位はパス単位、容量の合計は inode 単位で判定する。
         ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
     }
@@ -422,9 +434,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
     node.ino = inoToU64(dir_stat.ino);
     if (!ctx.cross_mount and dir_stat.dev != ctx.root_dev) return;
 
-    // ディレクトリ名がパターンに一致するなら、中のファイルは全て集計する。
-    const count_all_files = directorySelectsAllFiles(ctx, node);
-    const scan_files = ctx.cache_names.len == 0 or inCache(ctx.cache_names, node);
+    const selection = FileSelection.forDirectory(ctx, node);
 
     var batch = DirBatch{};
     errdefer batch.abandon();
@@ -445,10 +455,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
         }
 
         switch (kind) {
-            .file => {
-                if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
-                accountFile(ctx, dir, node, entry.name, false);
-            },
+            .file => accountFile(selection, ctx, dir, node, entry.name, false),
             .sym_link => {
                 if (!ctx.follow_symlinks) continue;
                 const st = dir.statFile(entry.name) catch |err| {
@@ -456,13 +463,10 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
                     continue;
                 };
                 switch (st.kind) {
-                    .file => {
-                        if (!scan_files or (!count_all_files and !fileMatchesOnly(ctx, entry.name))) continue;
-                        accountFile(ctx, dir, node, entry.name, true);
-                    },
+                    .file => accountFile(selection, ctx, dir, node, entry.name, true),
                     .directory => {
                         // 除外ディレクトリは開かない。中は走査せず、合計にも入れない。
-                        if (directoryExcluded(ctx, entry.name)) continue;
+                        if (nameExcluded(ctx, entry.name)) continue;
                         // 親 fd から最終要素だけ辿る。途中のパスは解決し直さない。
                         var child_dir = dir.openDir(entry.name, .{
                             .iterate = true,
@@ -502,7 +506,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
             },
             .directory => {
                 // 除外ディレクトリは開かない。中は走査せず、合計にも入れない。
-                if (directoryExcluded(ctx, entry.name)) continue;
+                if (nameExcluded(ctx, entry.name)) continue;
                 const opened = dir.openDir(entry.name, .{
                     .iterate = true,
                     .no_follow = true,
@@ -789,7 +793,7 @@ test "worker: file stat failure is a skip, not a zero-size success" {
     var node = ScanNode{ .name = ".", .path = dir_path_copy };
     var ctx = testingContext(allocator, &q, 0, &hardlinks, &visited);
 
-    accountFile(&ctx, tmp.dir, &node, "missing.txt", false);
+    accountFile(.all, &ctx, tmp.dir, &node, "missing.txt", false);
 
     try std.testing.expectEqual(@as(u32, 0), node.file_count);
     try std.testing.expectEqual(@as(u64, 0), node.total_size);
