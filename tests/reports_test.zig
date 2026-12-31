@@ -132,3 +132,24 @@ test "ranking considers every linked path while the limit counts an inode once" 
     const out = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--files", "-t1", "--assert-max=8" }, 0);
     try expect(contains(out, "/a/link"));
 }
+
+test "extension groups fold case, filter per file and charge links once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("dir");
+    try tmp.dir.writeFile(.{ .sub_path = "dir/a.TXT", .data = "abcd" });
+    try tmp.dir.writeFile(.{ .sub_path = "b.txt", .data = "12" });
+    try tmp.dir.writeFile(.{ .sub_path = ".env", .data = "34" });
+    try tmp.dir.writeFile(.{ .sub_path = "x.log", .data = "1" });
+    try std.posix.linkat(tmp.dir.fd, "dir/a.TXT", tmp.dir.fd, "other.zip", 0);
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--group-by=ext", "--min=2", "--assert-max=8" }, 0);
+    try expect(contains(out, "2    75.0%  .txt"));
+    try expect(contains(out, "25.0%  (none)"));
+    try expect(!contains(out, ".log"));
+    try before(out, ".txt", "(none)");
+    try before(out, "(none)", ".zip");
+    const empty = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "ext", "--min=5" }, 0);
+    try expect(contains(empty, "No matching"));
+}
