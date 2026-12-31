@@ -330,6 +330,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
 }
 
 const Subtree = struct {
+    name: ?[]const u8 = null,
     all_files: bool = false,
 };
 
@@ -340,6 +341,7 @@ fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, p
         .follow_symlinks = parsed.follow_links,
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
+        .root_name = subtree.name,
         .file_report = file_report,
         .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
@@ -406,7 +408,7 @@ fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const ty
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const path = try std.fs.path.join(scratch.allocator(), &.{ parsed.path, rule.path });
-    var subtree = Subtree{};
+    var subtree = Subtree{ .name = entry.nameSlice() };
     const pattern = @import("pattern");
     if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), root.nameSlice())) subtree.all_files = true;
     var parts = std.mem.splitScalar(u8, rule.path, '/');

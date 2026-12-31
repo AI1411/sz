@@ -192,3 +192,18 @@ test "budget preserves display filters when an ancestor matches only" {
     const out = try run(arena.allocator(), tmp.dir, &.{ "--budget=limits", "--only=app", "--min=4" }, 1);
     try expect(contains(out, "8 / 6 bytes  OVER"));
 }
+
+test "budget on a symlink uses its display name for only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("dist");
+    try tmp.dir.makeDir("app");
+    try tmp.dir.symLink("../app", "dist/link", .{});
+    try tmp.dir.writeFile(.{ .sub_path = "app/app", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "app/other", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "limits", .data = "{\"link\":\"3\"}" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "-L", "--budget=limits", "--only=app", "dist" }, 0);
+    try expect(contains(out, "3 / 3 bytes  OK"));
+}
