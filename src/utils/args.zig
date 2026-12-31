@@ -28,6 +28,7 @@ pub const Output = union(enum) {
     files,
     cache,
     ext,
+    project,
     multiple,
 };
 
@@ -392,9 +393,14 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "--group-by")) {
             if (self.group_by != null) return rejectDuplicate(name);
             const group = try optionValue(argv, index, name, inline_value, "group name");
-            self.group_by = if (std.mem.eql(u8, group, "cache")) .cache else if (std.mem.eql(u8, group, "ext")) .ext else {
-                std.debug.print("error: --group-by expects cache or ext\n", .{});
+            const mode = std.meta.stringToEnum(enum { cache, ext, project }, group) orelse {
+                std.debug.print("error: --group-by expects cache, ext or project\n", .{});
                 return error.InvalidArgument;
+            };
+            self.group_by = switch (mode) {
+                .cache => .cache,
+                .ext => .ext,
+                .project => .project,
             };
         } else if (std.mem.eql(u8, name, "--assert-growth")) {
             if (self.growth_limit != null) return rejectDuplicate(name);

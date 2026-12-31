@@ -19,6 +19,7 @@ pub const DirEntry = struct {
     dev: u64 = 0,
     /// スキャン時に開いたディレクトリの inode。
     ino: u64 = 0,
+    git_root: bool = false,
 
     /// name フィールドから Zig スライスとして名前を取得する。
     pub fn nameSlice(self: *const DirEntry) []const u8 {

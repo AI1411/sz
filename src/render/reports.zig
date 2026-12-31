@@ -64,3 +64,24 @@ pub fn renderExtensions(writer: *std.Io.Writer, groups: []@import("../scanner/ra
         try writer.writeByte('\n');
     }
 }
+
+pub const Projects = struct {
+    arena: std.mem.Allocator,
+    rows: std.ArrayList(Row) = .{},
+
+    pub fn collect(self: *Projects, dir: *const types.DirEntry, path: []const u8, parent: ?*Row) !void {
+        var local = Row{ .path = path, .size = 0 };
+        const owner = if (dir.git_root) &local else parent;
+        // The scanner includes only cache files. Attribute direct bytes here
+        // so that a nested Git root can start a new group inside a cache.
+        var direct = dir.total_size;
+        for (dir.children) |*child| {
+            direct -= child.total_size;
+            if (child.total_size == 0) continue;
+            const child_path = try std.fs.path.join(self.arena, &.{ path, child.nameSlice() });
+            try self.collect(child, child_path, owner);
+        }
+        if (owner) |row| row.size += direct;
+        if (local.size != 0) try self.rows.append(self.arena, local);
+    }
+};

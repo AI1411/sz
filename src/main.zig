@@ -45,7 +45,7 @@ const help_text =
     \\      --duplicates       Find identical files and sum redundant bytes
     \\      --files            Largest files across all directories (-t N)
     \\      --budget <JSON>    Check relative directory size limits
-    \\      --group-by <MODE>  Group by cache name (cache) or file extension (ext)
+    \\      --group-by <MODE>  Group by cache, ext or project (Git cache totals)
     \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
     \\  -L, --follow-links     Follow symbolic links
@@ -256,6 +256,11 @@ fn run() !void {
             }
         },
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
+        .project => {
+            var projects = reports.Projects{ .arena = allocator };
+            try projects.collect(&filtered_root, resolveAbsolute(allocator, parsed.path), null);
+            try reports.render(projects.rows.items, use_color);
+        },
         .duplicates => {
             if (!try candidates.render(&stdout_writer.interface, parsed.follow_links)) {
                 try stdout_writer.interface.flush();
@@ -362,7 +367,8 @@ fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, p
         .jobs = parsed.jobs,
         .root_name = subtree.name,
         .file_report = file_report,
-        .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
+        .projects = parsed.output == .project,
+        .cache_names = if (parsed.output == .cache or parsed.output == .project) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = if (subtree.all_files) &.{} else parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),

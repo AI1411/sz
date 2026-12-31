@@ -235,3 +235,50 @@ test "duplicate report verifies content and collapses aliases" {
     try expect(contains(empty, "Duplicate total: 0 bytes"));
     _ = try run(alloc, tmp.dir, &.{ "--duplicates", "--files" }, 1);
 }
+
+test "Git cache totals separate nested worktrees and exclude unowned caches" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "outer/.git", "outer/target/.next", "outer/target/nested/node_modules", "loose/target" }) |dir|
+        try tmp.dir.makePath(dir);
+    try tmp.dir.writeFile(.{ .sub_path = "outer/target/nested/.git", .data = "gitdir: elsewhere" });
+    try tmp.dir.writeFile(.{ .sub_path = "outer/target/.next/f", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "outer/target/nested/node_modules/f", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "loose/target/f", .data = "unowned" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--group-by=project", "--exclude=.git", "--assert-max=8" }, 0);
+    try before(out, "/outer/target/nested", "/outer\n");
+    try expect(!contains(out, "loose"));
+    try expect(contains(out, "5 B") and contains(out, "3 B"));
+    _ = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "project", "--assert-max=7", "outer" }, 1);
+}
+
+test "project cache ownership is independent of worker order" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "z/.git", "z/target", "a/.git", "a/target" }) |dir| try tmp.dir.makePath(dir);
+    try tmp.dir.writeFile(.{ .sub_path = "z/target/f", .data = "123" });
+    try std.posix.linkat(tmp.dir.fd, "z/target/f", tmp.dir.fd, "a/target/f", 0);
+    for ([_][]const u8{ "-j1", "-j4" }) |jobs| {
+        const out = try run(arena.allocator(), tmp.dir, &.{ "--group-by=project", jobs }, 0);
+        try expect(contains(out, "/a\n") and !contains(out, "/z\n"));
+    }
+}
+
+test "project follows a linked Git marker only with -L" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("repo/target");
+    try tmp.dir.makeDir("metadata");
+    try tmp.dir.symLink("../metadata", "repo/.git", .{});
+    try tmp.dir.writeFile(.{ .sub_path = "repo/target/out", .data = "123" });
+    const skipped = try run(arena.allocator(), tmp.dir, &.{"--group-by=project"}, 0);
+    try expect(contains(skipped, "No matching"));
+    const followed = try run(arena.allocator(), tmp.dir, &.{ "--group-by=project", "-L" }, 0);
+    try expect(contains(followed, "/repo\n"));
+}
