@@ -1,3 +1,4 @@
+const budget = @import("budget.zig");
 const std = @import("std");
 const args_mod = @import("utils/args.zig");
 const scanner = @import("scanner/parallel.zig");
@@ -42,6 +43,7 @@ const help_text =
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
     \\      --files            Largest files across all directories (-t N)
+    \\      --budget <JSON>    Check relative directory size limits
     \\      --group-by cache   Sum development caches by directory name
     \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
@@ -181,6 +183,10 @@ fn run() !void {
         };
     }
 
+    const rules = if (parsed.output == .budget) budget.load(allocator, parsed.output.budget) catch |err| {
+        reportLabeled("sz: invalid budget '", parsed.output.budget, err);
+        std.process.exit(1);
+    } else &.{};
     const filters = Filters{ .min = parsed.min_size, .max = parsed.max_size, .days = older_days };
     if (parsed.output == .multiple) {
         const rows = try allocator.alloc(ranking_mod.Row, parsed.paths.len);
@@ -219,6 +225,12 @@ fn run() !void {
     switch (parsed.output) {
         .multiple => unreachable,
         .quiet => {},
+        .budget => {
+            if (!try budget.check(&stdout_writer.interface, rules, &filtered_root)) {
+                try stdout_writer.interface.flush();
+                std.process.exit(1);
+            }
+        },
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
         .files => try reports.render(ranking.heap.items, use_color),
         .compare => |cp| {
