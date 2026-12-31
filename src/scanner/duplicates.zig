@@ -19,7 +19,21 @@ const Candidate = struct {
     }
 
     fn hash(self: *Candidate, follow: bool) !void {
-        const file = std.fs.File{ .handle = try posix.open(self.path, .{
+        // A reachable file name can push the full path past PATH_MAX.
+        var parent: ?std.fs.Dir = null;
+        defer if (parent) |*dir| dir.close();
+        if (self.path.len >= std.fs.max_path_bytes) {
+            parent = try std.fs.openDirAbsolute("/", .{});
+            var parts = std.mem.tokenizeScalar(u8, std.fs.path.dirname(self.path).?, '/');
+            while (parts.next()) |part| {
+                const next = try parent.?.openDir(part, .{ .no_follow = !follow });
+                parent.?.close();
+                parent = next;
+            }
+        }
+        const dir_fd = if (parent) |dir| dir.fd else posix.AT.FDCWD;
+        const path = if (parent != null) std.fs.path.basename(self.path) else self.path;
+        const file = std.fs.File{ .handle = try posix.openat(dir_fd, path, .{
             .ACCMODE = .RDONLY,
             .NONBLOCK = true,
             .NOFOLLOW = !follow,
