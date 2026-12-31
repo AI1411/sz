@@ -42,7 +42,7 @@ const help_text =
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
     \\      --files            Largest files across all directories (-t N)
-    \\      --group-by cache   Sum development caches by directory name
+    \\      --group-by <MODE>  Group by cache name (cache) or file extension (ext)
     \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
     \\  -L, --follow-links     Follow symbolic links
@@ -73,7 +73,7 @@ const help_text =
     \\  cannot contain a comma. An option that takes one value cannot be repeated.
     \\
     \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
-    \\  --files, --group-by cache and multiple paths are also exclusive outputs.
+    \\  --files, --group-by and multiple paths are also exclusive outputs.
     \\  --assert-max may be combined with one of those outputs.
     \\  --color=auto colors directory names, sizes, and bars when stdout is a
     \\  terminal and NO_COLOR is unset or empty. --color=always forces color.
@@ -200,12 +200,18 @@ fn run() !void {
 
     var ranking = ranking_mod.Ranking{
         .limit = parsed.top,
+    };
+    defer ranking.deinit();
+    var ext_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ext_arena.deinit();
+    var extensions = ranking_mod.Extensions{ .arena = ext_arena.allocator() };
+    var report = ranking_mod.FileReport{
+        .target = if (parsed.output == .ext) .{ .ext = &extensions } else .{ .files = &ranking },
         .min = parsed.min_size orelse 0,
         .max = parsed.max_size orelse std.math.maxInt(u64),
         .older_than = if (older_days) |days| std.time.timestamp() - @as(i64, days) * 86400 else null,
     };
-    defer ranking.deinit();
-    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.output == .files) &ranking else null);
+    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.output == .files or parsed.output == .ext) &report else null);
     var filtered_root = scan.result.root;
     const result = scan.result;
     const elapsed_ms = scan.elapsed_ms;
@@ -220,6 +226,7 @@ fn run() !void {
         .multiple => unreachable,
         .quiet => {},
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
+        .ext => try reports.renderExtensions(&stdout_writer.interface, extensions.groups.values(), filtered_root.total_size),
         .files => try reports.render(ranking.heap.items, use_color),
         .compare => |cp| {
             const snap = snapshot.load(allocator, cp) catch |err| {
@@ -301,14 +308,14 @@ fn run() !void {
 const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
 const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
 
-fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, ranking: ?*ranking_mod.Ranking) !Scan {
+fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, file_report: ?*ranking_mod.FileReport) !Scan {
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     var result = scanner.scan(allocator, path, .{
         .follow_symlinks = parsed.follow_links,
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
-        .ranking = ranking,
+        .file_report = file_report,
         .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
@@ -351,7 +358,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
 
     // フィルタリングされた DirEntry ツリーを構築する。
     // TUI の削除成功時に、この木のサイズと件数を書き換える。
-    if (parsed.output != .files) result.root = try tree_filter.filterTree(
+    if (file_report == null) result.root = try tree_filter.filterTree(
         allocator,
         &result.root,
         parsed.excludePatterns(),
