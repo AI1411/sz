@@ -64,6 +64,7 @@ pub const WorkerContext = struct {
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
     projects: bool = false,
+    stable_hardlinks: bool = false,
     cache_names: []const []const u8 = &.{},
     file_report: ?*@import("ranking.zig").FileReport = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
@@ -346,7 +347,7 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
         collected catch |err| recordScanError(ctx, node.path, name, err);
     }
     noteFileMtime(node, os_stat);
-    if (ctx.projects and os_stat.nlink > 1) {
+    if (ctx.stable_hardlinks and os_stat.nlink > 1) {
         ctx.hardlinks.recordOwner(inodeKey(os_stat.dev, os_stat.ino), node, size) catch |err|
             recordScanError(ctx, node.path, name, err);
     } else if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {

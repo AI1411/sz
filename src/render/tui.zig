@@ -166,13 +166,15 @@ const SortMode = enum {
     size,
     name,
     file_count,
+    growth,
 
     /// 次のソートモードにサイクルする
     fn next(self: SortMode) SortMode {
         return switch (self) {
             .size => .name,
             .name => .file_count,
-            .file_count => .size,
+            .file_count => .growth,
+            .growth => .size,
         };
     }
 
@@ -182,6 +184,7 @@ const SortMode = enum {
             .size => "size",
             .name => "name",
             .file_count => "files",
+            .growth => "growth",
         };
     }
 };
@@ -198,6 +201,7 @@ const Key = enum {
     page_up,
     page_down,
     enter,
+    rescan,
     sort, // s: ソート切替
     delete, // d: 削除操作
     confirm_yes, // y: 削除確認ダイアログで「はい」
@@ -288,6 +292,7 @@ fn keyFromByte(b: u8) Key {
         0x03 => .ctrl_c,
         'q', 'Q' => .quit,
         '\r', '\n' => .enter,
+        'r', 'R' => .rescan,
         's', 'S' => .sort,
         'd', 'D' => .delete,
         'y', 'Y' => .confirm_yes,
@@ -459,17 +464,35 @@ fn sortedChildIndices(
     children: []const types.DirEntry,
     sort_mode: SortMode,
 ) ![]usize {
+    return sortedWithBaseline(allocator, children, sort_mode, null);
+}
+
+const Baseline = std.AutoHashMapUnmanaged(*const types.DirEntry, u64);
+
+fn growth(entry: *const types.DirEntry, baseline: ?*const Baseline) i128 {
+    const before = if (baseline) |sizes| sizes.get(entry) orelse 0 else 0;
+    return @as(i128, entry.total_size) - before;
+}
+
+fn sortedWithBaseline(
+    allocator: std.mem.Allocator,
+    children: []const types.DirEntry,
+    sort_mode: SortMode,
+    baseline: ?*const Baseline,
+) ![]usize {
     const indices = try allocator.alloc(usize, children.len);
     for (indices, 0..) |*idx, i| idx.* = i;
 
     const SortCtx = struct {
         children: []const types.DirEntry,
         mode: SortMode,
+        baseline: ?*const Baseline,
 
         fn lessThan(ctx: @This(), a: usize, b: usize) bool {
             const ca = ctx.children[a];
             const cb = ctx.children[b];
             return switch (ctx.mode) {
+                .growth => growth(&ctx.children[a], ctx.baseline) > growth(&ctx.children[b], ctx.baseline),
                 .size => ca.total_size > cb.total_size,
                 .name => std.mem.lessThan(u8, ca.nameSlice(), cb.nameSlice()),
                 .file_count => ca.file_count > cb.file_count,
@@ -477,7 +500,7 @@ fn sortedChildIndices(
         }
     };
 
-    std.sort.block(usize, indices, SortCtx{ .children = children, .mode = sort_mode }, SortCtx.lessThan);
+    std.sort.block(usize, indices, SortCtx{ .children = children, .mode = sort_mode, .baseline = baseline }, SortCtx.lessThan);
     return indices;
 }
 
@@ -566,12 +589,14 @@ fn writeExpandedPath(list: []const Item, index: usize, w: anytype) !void {
 
 /// ディレクトリごとのソート済み子インデックス。ソートモードが変わるまで残す。
 const SortCache = struct {
+    baseline: Baseline = .{},
     mode: SortMode = .size,
     entries: std.AutoHashMap(usize, []usize),
 
     fn deinit(self: *SortCache, allocator: std.mem.Allocator) void {
         self.clear(allocator);
         self.entries.deinit();
+        self.baseline.deinit(allocator);
     }
 
     fn clear(self: *SortCache, allocator: std.mem.Allocator) void {
@@ -592,7 +617,7 @@ const SortCache = struct {
         }
         const key = @intFromPtr(entry);
         if (self.entries.get(key)) |cached| return cached;
-        const indices = try sortedChildIndices(allocator, entry.children, mode);
+        const indices = try sortedWithBaseline(allocator, entry.children, mode, &self.baseline);
         errdefer allocator.free(indices);
         try self.entries.put(key, indices);
         return indices;
@@ -618,6 +643,7 @@ const State = struct {
     /// 直近の削除失敗メッセージ。status_len == 0 なら未設定。
     status_buf: [384]u8 = undefined,
     status_len: usize = 0,
+    before_deletion: Baseline = .{},
     /// 展開中ディレクトリのソート結果。ソートモードか削除で捨てる。
     sort_cache: SortCache,
     /// 画面用のフラットリスト。展開・ドリル・ソート・削除のときだけ作り直す。
@@ -638,6 +664,45 @@ const State = struct {
             .scan_base_path = scan_base_path,
             .sort_cache = .{ .entries = std.AutoHashMap(usize, []usize).init(allocator) },
         };
+    }
+
+    // Match siblings by name. Preserve navigation without retaining pointers
+    // into the previous scan arena.
+    fn restoreTree(self: *State, old: *const State, previous: *const types.DirEntry, current: *const types.DirEntry, selected: ?*const types.DirEntry, restored: *?*const types.DirEntry) !void {
+        try self.sort_cache.baseline.put(self.allocator, current, old.before_deletion.get(previous) orelse previous.total_size);
+        if (previous == selected) restored.* = current;
+        if (old.expanded.contains(@intFromPtr(previous))) try self.expanded.put(@intFromPtr(current), {});
+        const depth = self.root_stack.items.len;
+        if (depth < old.root_stack.items.len and previous == old.root_stack.items[depth])
+            try self.root_stack.append(self.allocator, current);
+
+        if (current.children.len == 0 or previous.children.len == 0) return;
+        var siblings = std.StringHashMap(*const types.DirEntry).init(self.allocator);
+        defer siblings.deinit();
+        for (previous.children) |*child| {
+            if (!old.deleted.contains(@intFromPtr(child))) try siblings.put(child.nameSlice(), child);
+        }
+        for (current.children) |*child| {
+            const before = siblings.get(child.nameSlice()) orelse continue;
+            try self.restoreTree(old, before, child, selected, restored);
+        }
+    }
+
+    fn refreshed(self: *State, root: *const types.DirEntry) !State {
+        const list = try self.visibleItems();
+        const selected = if (self.cursor < list.len) list[self.cursor].entry else null;
+        var next = try State.init(self.allocator, root, self.scan_base_path);
+        errdefer next.deinit();
+        next.sort_mode = self.sort_mode;
+        var restored: ?*const types.DirEntry = null;
+        try next.restoreTree(self, self.root_stack.items[0], root, selected, &restored);
+        for (try next.visibleItems(), 0..) |item, index| {
+            if (item.entry == restored) {
+                next.cursor = index;
+                break;
+            }
+        }
+        return next;
     }
 
     fn clearStatus(self: *State) void {
@@ -663,6 +728,7 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
+        self.before_deletion.deinit(self.allocator);
         self.root_stack.deinit(self.allocator);
         self.expanded.deinit();
         self.deleted.deinit();
@@ -820,6 +886,10 @@ const State = struct {
             };
         }
 
+        // Keep the last measured totals even when deletion updates the live tree.
+        for (chain[0 .. chain.len - 1]) |ancestor| {
+            _ = try self.before_deletion.getOrPutValue(self.allocator, ancestor, ancestor.total_size);
+        }
         const kind = deleteVerified(self.allocator, current, chain[chain.len - 1]) catch |err| {
             self.setDeleteError(err, full_path);
             return false;
@@ -1051,6 +1121,15 @@ fn writeFit(writer: anytype, col: *usize, cols: usize, text: []const u8) !void {
     col.* += written + 1;
 }
 
+fn writeGrowth(writer: anytype, col: *usize, cols: usize, state: *const State, entry: *const types.DirEntry) !void {
+    const baseline = &state.sort_cache.baseline;
+    if (baseline.count() == 0) return;
+    const delta = growth(entry, baseline);
+    var buf: [16]u8 = undefined;
+    try writeFit(writer, col, cols, if (delta < 0) " -" else if (delta > 0) " +" else " ");
+    try writeFit(writer, col, cols, size_fmt.fmt(&buf, @intCast(@abs(delta))));
+}
+
 fn writeSized(writer: anytype, col: *usize, cols: usize, size_str: []const u8) !void {
     const width = size_fmt.display_width;
     if (size_str.len < width) {
@@ -1102,7 +1181,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
     var header_buf: [160]u8 = undefined;
     const keys = std.fmt.bufPrint(
         &header_buf,
-        "  [↑↓/jk] nav [Enter] expand [←→] drill [s] sort:{s} [d] del [q/^C] quit",
+        "  [r] rescan [s] sort:{s} [q/^C] quit [d] del [Enter] expand [←→] drill [jk] nav",
         .{state.sort_mode.label()},
     ) catch "  [q/^C] quit";
     try writeFit(writer, &col, term.cols, keys);
@@ -1124,6 +1203,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
     col = 0;
     try writeFit(writer, &col, term.cols, "  ");
     try writeSized(writer, &col, term.cols, root_size_str);
+    try writeGrowth(writer, &col, term.cols, state, root);
     try writeFit(writer, &col, term.cols, "  ");
     try writeFit(writer, &col, term.cols, root.nameSlice());
     try writer.writeByte('\n');
@@ -1159,6 +1239,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
         try writeFit(writer, &col, term.cols, connector);
         try writeFit(writer, &col, term.cols, indicator);
         try writeSized(writer, &col, term.cols, size_str);
+        try writeGrowth(writer, &col, term.cols, state, item.entry);
         try writeFit(writer, &col, term.cols, "  ");
         try writeFit(writer, &col, term.cols, item.entry.nameSlice());
         if (is_cursor) {
@@ -1245,7 +1326,7 @@ fn getTerminalRows() usize {
 /// TUIモードを起動してユーザー操作を処理する。
 /// `root` はスキャン済みの DirEntry ルート。
 /// `scan_path` はスキャン対象パス (絶対・相対どちらでも可)。
-pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path: []const u8) !void {
+pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path: []const u8, rescan: anytype) !void {
     // スキャンパスを絶対パスに解決 (失敗時はそのまま使う)
     var base_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const base_path = std.fs.cwd().realpath(scan_path, &base_path_buf) catch scan_path;
@@ -1260,7 +1341,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
     // 代替スクリーンに入る。終了時に起動前の画面へ戻すため、ここでは主画面を消さない。
     try std.fs.File.stdout().writeAll(esc.enter_screen);
 
-    var state = try State.init(allocator, root, base_path);
+    var active = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer active.deinit();
+    var state = try State.init(std.heap.smp_allocator, root, base_path);
     defer state.deinit();
 
     // フレームバッファ: 1フレーム分の出力を溜めてから一括出力することでちらつきを防ぐ
@@ -1337,7 +1420,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 if (list.len == 0) continue;
                 const item = list[state.cursor];
                 if (item.entry.children.len == 0) continue;
-                try state.root_stack.append(allocator, item.entry);
+                try state.root_stack.append(state.allocator, item.entry);
                 state.cursor = 0;
                 state.expanded.clearRetainingCapacity();
                 state.invalidateItems();
@@ -1354,8 +1437,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
             },
 
             .sort => {
-                // ソートモードをサイクル: size → name → files → size
+                // ソートモードをサイクル: size → name → files → growth → size
                 state.sort_mode = state.sort_mode.next();
+                if (state.sort_mode == .growth and state.sort_cache.baseline.count() == 0) state.sort_mode = .size;
                 state.cursor = 0;
                 state.invalidateItems();
             },
@@ -1365,6 +1449,24 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 if (list.len > 0) {
                     state.confirm_delete = true;
                 }
+            },
+
+            .rescan => {
+                var pending = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                errdefer pending.deinit();
+                const fresh = try pending.allocator().create(types.DirEntry);
+                fresh.* = rescan.read(pending.allocator(), base_path) catch |err| {
+                    if (err == error.LimitExceeded) return err;
+                    pending.deinit();
+                    const msg = try std.fmt.bufPrint(&state.status_buf, "Rescan failed: {s}", .{@errorName(err)});
+                    state.status_len = msg.len;
+                    continue;
+                };
+                const next = try state.refreshed(fresh);
+                state.deinit();
+                active.deinit();
+                active = pending;
+                state = next;
             },
 
             .confirm_yes, .confirm_no, .escape, .unknown => {},
@@ -1515,7 +1617,8 @@ test "sortedChildIndices: name ascending" {
 test "SortMode: next cycles correctly" {
     try std.testing.expectEqual(SortMode.name, SortMode.size.next());
     try std.testing.expectEqual(SortMode.file_count, SortMode.name.next());
-    try std.testing.expectEqual(SortMode.size, SortMode.file_count.next());
+    try std.testing.expectEqual(SortMode.growth, SortMode.file_count.next());
+    try std.testing.expectEqual(SortMode.size, SortMode.growth.next());
 }
 
 test "State: init and currentRoot" {
@@ -2007,6 +2110,10 @@ test "deleteItem: success subtracts size and counts from parent and root" {
     try std.testing.expectEqual(@as(u64, 60), root_children[0].total_size);
     try std.testing.expectEqual(@as(u32, 2), root_children[0].file_count);
     try std.testing.expectEqual(@as(u32, 1), root_children[0].dir_count);
+    const updated = makeEntry("root", 80, &.{});
+    var refreshed = try state.refreshed(&updated);
+    defer refreshed.deinit();
+    try std.testing.expectEqual(@as(i128, -20), growth(&updated, &refreshed.sort_cache.baseline));
     // root: 100-20, files 4-1, dirs 3-1
     try std.testing.expectEqual(@as(u64, 80), root.total_size);
     try std.testing.expectEqual(@as(u32, 3), root.file_count);
@@ -2544,4 +2651,44 @@ test "regression #97: readKey returns each buffered key and finishes a split ESC
     try posix.dup2(saved_in, STDIN_FD);
     posix.close(saved_in);
     restored_in = true;
+}
+
+test "rescan matches paths after reordering and keeps expanded selection" {
+    var before = [_]types.DirEntry{ makeEntry("a", 9, &.{}), makeEntry("b", 1, &.{}) };
+    var dirs = [_]types.DirEntry{makeEntry("project", 10, &before)};
+    const root = makeEntry("root", 10, &dirs);
+    var old = try State.init(std.testing.allocator, &root, "/root");
+    defer old.deinit();
+    try old.expanded.put(@intFromPtr(&dirs[0]), {});
+    old.cursor = 1;
+    old.sort_mode = .growth;
+    var after = [_]types.DirEntry{ makeEntry("b", 10, &.{}), makeEntry("a", 8, &.{}), makeEntry("c", 2, &.{}) };
+    var fresh = [_]types.DirEntry{makeEntry("project", 20, &after)};
+    const updated = makeEntry("root", 20, &fresh);
+    var next = try old.refreshed(&updated);
+    defer next.deinit();
+    const list = try next.visibleItems();
+    try std.testing.expectEqual(@as(usize, 4), list.len);
+    try std.testing.expectEqualStrings("a", list[next.cursor].entry.nameSlice());
+    try std.testing.expectEqualStrings("b", list[1].entry.nameSlice());
+    try std.testing.expectEqual(@as(i128, -1), growth(&after[1], &next.sort_cache.baseline));
+    try std.testing.expectEqual(@as(i128, 2), growth(&after[2], &next.sort_cache.baseline));
+}
+
+test "rescan uses the most recent scan and recovers when the drilled path disappears" {
+    var children = [_]types.DirEntry{makeEntry("app", 7, &.{})};
+    const root = makeEntry("root", 7, &children);
+    var first = try State.init(std.testing.allocator, &root, "/root");
+    defer first.deinit();
+    try first.root_stack.append(first.allocator, &children[0]);
+    const empty = makeEntry("root", 0, &.{});
+    var second = try first.refreshed(&empty);
+    defer second.deinit();
+    try std.testing.expectEqual(&empty, second.currentRoot());
+    var third = try second.refreshed(&root);
+    defer third.deinit();
+    var output: std.ArrayList(u8) = .{};
+    defer output.deinit(std.testing.allocator);
+    try render(output.writer(std.testing.allocator), &third, try third.visibleItems(), .{ .cols = 100, .rows = 24 });
+    try std.testing.expect(std.mem.indexOf(u8, output.items, "+7") != null);
 }

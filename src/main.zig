@@ -319,7 +319,9 @@ fn run() !void {
             });
         },
         .interactive => {
-            tui.run(allocator, &filtered_root, parsed.path) catch |err| switch (err) {
+            var exceeded: u64 = 0;
+            tui.run(allocator, &filtered_root, parsed.path, Rescan{ .parsed = &parsed, .filters = filters, .exceeded = &exceeded }) catch |err| switch (err) {
+                error.LimitExceeded => checkLimit(&parsed, exceeded),
                 error.NotATerminal => {
                     std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
                     std.process.exit(1);
@@ -346,6 +348,24 @@ fn run() !void {
     exitIfScanIncomplete(result);
 }
 
+const Rescan = struct {
+    exceeded: *u64,
+    parsed: *const args_mod.Args,
+    filters: Filters,
+
+    pub fn read(self: Rescan, allocator: std.mem.Allocator, path: []const u8) !types.DirEntry {
+        const scan = try scanPath(allocator, self.parsed, path, self.filters, null);
+        if (scan.result.perm_errors != 0 or scan.result.skip_errors != 0) return error.IncompleteScan;
+        if (self.parsed.assert_max) |limit| {
+            if (scan.result.root.total_size > limit) {
+                self.exceeded.* = scan.result.root.total_size;
+                return error.LimitExceeded;
+            }
+        }
+        return scan.result.root;
+    }
+};
+
 const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
 const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
 
@@ -368,11 +388,12 @@ fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, p
         .root_name = subtree.name,
         .file_report = file_report,
         .projects = parsed.output == .project,
+        .stable_hardlinks = parsed.output == .interactive,
         .cache_names = if (parsed.output == .cache or parsed.output == .project) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = if (subtree.all_files) &.{} else parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
-    }) catch |err| if (subtree.name != null) return err else switch (err) {
+    }) catch |err| if (subtree.name != null or parsed.output == .interactive) return err else switch (err) {
         // スレッド起動失敗は scan 側が理由付きで出している。
         error.WorkerStartFailed => std.process.exit(1),
         else => {

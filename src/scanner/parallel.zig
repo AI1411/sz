@@ -27,6 +27,7 @@ pub const ScanOptions = struct {
     /// ファイル名は大文字小文字を区別しない。ディレクトリ名が一致したときは中身を全て集計する。
     only_patterns: []const []const u8 = &.{},
     projects: bool = false,
+    stable_hardlinks: bool = false,
     cache_names: []const []const u8 = &.{},
     file_report: ?*@import("ranking.zig").FileReport = null,
     /// --exclude / --preset dev。一致したディレクトリは走査しない。
@@ -197,6 +198,7 @@ pub fn scan(
         .only_patterns = options.only_patterns,
         .file_report = options.file_report,
         .projects = options.projects,
+        .stable_hardlinks = options.projects or options.stable_hardlinks,
         .cache_names = options.cache_names,
         .exclude_patterns = options.exclude_patterns,
         .hardlinks = &hardlinks,
@@ -231,7 +233,7 @@ pub fn scan(
     }
 
     // DirEntry ツリーを結果用アロケータへ写す。スキャン用アリーナは defer で捨てる。
-    if (options.projects) hardlinks.chargeOwners();
+    if (ctx.stable_hardlinks) hardlinks.chargeOwners();
     const root_entry = try buildDirEntry(allocator, root_node, 0);
     const perm_errors = ctx.perm_errors.load(.monotonic);
     const skip_errors = ctx.skip_errors.load(.monotonic);
