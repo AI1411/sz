@@ -643,6 +643,7 @@ const State = struct {
     /// 直近の削除失敗メッセージ。status_len == 0 なら未設定。
     status_buf: [384]u8 = undefined,
     status_len: usize = 0,
+    before_deletion: Baseline = .{},
     /// 展開中ディレクトリのソート結果。ソートモードか削除で捨てる。
     sort_cache: SortCache,
     /// 画面用のフラットリスト。展開・ドリル・ソート・削除のときだけ作り直す。
@@ -668,7 +669,7 @@ const State = struct {
     // Match siblings by name. Preserve navigation without retaining pointers
     // into the previous scan arena.
     fn restoreTree(self: *State, old: *const State, previous: *const types.DirEntry, current: *const types.DirEntry, selected: ?*const types.DirEntry, restored: *?*const types.DirEntry) !void {
-        try self.sort_cache.baseline.put(self.allocator, current, previous.total_size);
+        try self.sort_cache.baseline.put(self.allocator, current, old.before_deletion.get(previous) orelse previous.total_size);
         if (previous == selected) restored.* = current;
         if (old.expanded.contains(@intFromPtr(previous))) try self.expanded.put(@intFromPtr(current), {});
         const depth = self.root_stack.items.len;
@@ -727,6 +728,7 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
+        self.before_deletion.deinit(self.allocator);
         self.root_stack.deinit(self.allocator);
         self.expanded.deinit();
         self.deleted.deinit();
@@ -884,6 +886,10 @@ const State = struct {
             };
         }
 
+        // Keep the last measured totals even when deletion updates the live tree.
+        for (chain[0 .. chain.len - 1]) |ancestor| {
+            _ = try self.before_deletion.getOrPutValue(self.allocator, ancestor, ancestor.total_size);
+        }
         const kind = deleteVerified(self.allocator, current, chain[chain.len - 1]) catch |err| {
             self.setDeleteError(err, full_path);
             return false;
