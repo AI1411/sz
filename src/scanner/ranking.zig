@@ -22,20 +22,9 @@ pub const Ranking = struct {
     mutex: std.Thread.Mutex = .{},
     heap: Heap = Heap.init(std.heap.smp_allocator, {}),
     limit: usize,
-    min: u64,
-    max: u64,
-    older_than: ?i64,
-
     pub fn deinit(self: *Ranking) void {
         for (self.heap.items) |row| self.heap.allocator.free(row.path);
         self.heap.deinit();
-    }
-
-    pub fn matches(self: *const Ranking, size: u64, mtime: i64) bool {
-        if (self.older_than) |cutoff| {
-            if (mtime <= 0 or mtime >= cutoff) return false;
-        }
-        return size >= self.min and size <= self.max;
     }
 
     pub fn consider(self: *Ranking, dir: []const u8, name: []const u8, size: u64) !void {
@@ -57,5 +46,19 @@ pub const Ranking = struct {
         }
         errdefer allocator.free(path);
         try self.heap.add(row);
+    }
+};
+
+pub const FileReport = struct {
+    ranking: *Ranking,
+    min: u64,
+    max: u64,
+    older_than: ?i64,
+
+    pub fn matches(self: *const FileReport, size: u64, mtime: i64) bool {
+        if (self.older_than) |cutoff| {
+            if (mtime <= 0 or mtime >= cutoff) return false;
+        }
+        return size >= self.min and size <= self.max;
     }
 };

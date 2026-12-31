@@ -63,7 +63,7 @@ pub const WorkerContext = struct {
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
     cache_names: []const []const u8 = &.{},
-    ranking: ?*@import("ranking.zig").Ranking = null,
+    file_report: ?*@import("ranking.zig").FileReport = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
     /// サイズ・件数・配下ファイルの更新時刻は親の合計に含めない。ファイル名は対象外。
     exclude_patterns: []const []const u8 = &.{},
@@ -311,10 +311,10 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
         @as(u64, @intCast(os_stat.blocks)) * 512
     else
         0;
-    if (ctx.ranking) |ranking| {
-        if (nameExcluded(ctx, name) or !ranking.matches(size, getStatMtime(os_stat))) return;
+    if (ctx.file_report) |report| {
+        if (nameExcluded(ctx, name) or !report.matches(size, getStatMtime(os_stat))) return;
         // 順位はパス単位、容量の合計は inode 単位で判定する。
-        ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
+        report.ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
     }
     noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
