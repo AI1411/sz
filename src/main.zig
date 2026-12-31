@@ -42,6 +42,7 @@ const help_text =
     \\  -d, --depth <N>        Max display depth (default: 3)
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
+    \\      --duplicates       Find identical files and sum redundant bytes
     \\      --files            Largest files across all directories (-t N)
     \\      --budget <JSON>    Check relative directory size limits
     \\      --group-by <MODE>  Group by cache name (cache) or file extension (ext)
@@ -75,7 +76,7 @@ const help_text =
     \\  cannot contain a comma. An option that takes one value cannot be repeated.
     \\
     \\  --compare, --save, --json, --csv, -i, and --flat cannot be combined.
-    \\  --files, --group-by and multiple paths are also exclusive outputs.
+    \\  --duplicates, --files, --group-by and multiple paths are also exclusive outputs.
     \\  --assert-max may be combined with one of those outputs.
     \\  --color=auto colors directory names, sizes, and bars when stdout is a
     \\  terminal and NO_COLOR is unset or empty. --color=always forces color.
@@ -208,22 +209,34 @@ fn run() !void {
         .limit = parsed.top,
     };
     defer ranking.deinit();
-    var ext_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer ext_arena.deinit();
-    var extensions = ranking_mod.Extensions{ .arena = ext_arena.allocator() };
+    var report_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer report_arena.deinit();
+    var extensions = ranking_mod.Extensions{ .arena = report_arena.allocator() };
+    var candidates = @import("scanner/duplicates.zig").Candidates{ .arena = report_arena.allocator() };
     var report = ranking_mod.FileReport{
-        .target = if (parsed.output == .ext) .{ .ext = &extensions } else .{ .files = &ranking },
+        .target = switch (parsed.output) {
+            .ext => .{ .ext = &extensions },
+            .duplicates => .{ .duplicates = &candidates },
+            else => .{ .files = &ranking },
+        },
         .min = parsed.min_size orelse 0,
         .max = parsed.max_size orelse std.math.maxInt(u64),
         .older_than = if (older_days) |days| std.time.timestamp() - @as(i64, days) * 86400 else null,
     };
-    const scan = try scanPath(allocator, &parsed, parsed.path, filters, if (parsed.output == .files or parsed.output == .ext) &report else null);
+    const scan = try scanPath(allocator, &parsed, parsed.path, filters, switch (parsed.output) {
+        .files, .ext, .duplicates => &report,
+        else => null,
+    });
     var filtered_root = scan.result.root;
     const result = scan.result;
     const elapsed_ms = scan.elapsed_ms;
     var caches = reports.Caches{};
     if (parsed.output == .cache) caches.collect(&filtered_root);
-    checkLimit(&parsed, if (parsed.output == .cache) caches.total else filtered_root.total_size);
+    checkLimit(&parsed, switch (parsed.output) {
+        .cache => caches.total,
+        .duplicates => candidates.totalSize(),
+        else => filtered_root.total_size,
+    });
 
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
@@ -243,6 +256,12 @@ fn run() !void {
             }
         },
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
+        .duplicates => {
+            if (!try candidates.render(&stdout_writer.interface, parsed.follow_links)) {
+                try stdout_writer.interface.flush();
+                std.process.exit(1);
+            }
+        },
         .ext => try reports.renderExtensions(&stdout_writer.interface, extensions.groups.values(), filtered_root.total_size),
         .files => try reports.render(ranking.heap.items, use_color),
         .compare => |cp| {

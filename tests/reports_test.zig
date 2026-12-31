@@ -207,3 +207,31 @@ test "budget on a symlink uses its display name for only" {
     const out = try run(arena.allocator(), tmp.dir, &.{ "-L", "--budget=limits", "--only=app", "dist" }, 0);
     try expect(contains(out, "3 / 3 bytes  OK"));
 }
+
+test "duplicate report verifies content and collapses aliases" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try tmp.dir.makeDir("sub");
+    for ([_][]const u8{ "a", "b", "sub/c" }) |path|
+        try tmp.dir.writeFile(.{ .sub_path = path, .data = "abcd" });
+    try tmp.dir.writeFile(.{ .sub_path = "different", .data = "abce" });
+    try std.posix.linkat(tmp.dir.fd, "a", tmp.dir.fd, "hard", 0);
+    try tmp.dir.symLink("a", "sym", .{});
+    try tmp.dir.symLink("b", "alias", .{});
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--assert-max=16" }, 0);
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--assert-max=15" }, 1);
+    try tmp.dir.deleteFile("alias");
+    const out = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--min=4" }, 0);
+    try expect(contains(out, "3 copies  8 duplicate bytes"));
+    try expect(contains(out, "Duplicate total: 8 bytes"));
+    try before(out, "/a\n", "/b\n");
+    try expect(!contains(out, "different") and !contains(out, "/hard") and !contains(out, "/sym"));
+    const filtered = try run(alloc, tmp.dir, &.{ "--duplicates", "--exclude=sub" }, 0);
+    try expect(contains(filtered, "Duplicate total: 4 bytes"));
+    const empty = try run(alloc, tmp.dir, &.{ "--duplicates", "--min=5" }, 0);
+    try expect(contains(empty, "Duplicate total: 0 bytes"));
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "--files" }, 1);
+}
