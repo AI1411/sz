@@ -198,12 +198,30 @@ fn unsignedStatInt(value: anytype) u64 {
 pub const HardlinkSet = struct {
     mutex: std.Thread.Mutex = .{},
     seen: std.AutoHashMap(InodeKey, void),
+    owners: std.AutoHashMapUnmanaged(InodeKey, Owner) = .{},
+    const Owner = struct { node: *ScanNode, size: u64 };
+
+    fn recordOwner(self: *HardlinkSet, key: InodeKey, node: *ScanNode, size: u64) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const owner = try self.owners.getOrPut(self.seen.allocator, key);
+        if (!owner.found_existing or std.mem.lessThan(u8, node.path, owner.value_ptr.node.path)) {
+            owner.value_ptr.* = .{ .node = node, .size = size };
+        }
+    }
+
+    // Only the scanning worker can change a node until all workers join.
+    pub fn chargeOwners(self: *HardlinkSet) void {
+        var iter = self.owners.valueIterator();
+        while (iter.next()) |owner| owner.node.addSize(owner.size);
+    }
 
     pub fn init(allocator: std.mem.Allocator) HardlinkSet {
         return .{ .seen = std.AutoHashMap(InodeKey, void).init(allocator) };
     }
 
     pub fn deinit(self: *HardlinkSet) void {
+        self.owners.deinit(self.seen.allocator);
         self.seen.deinit();
     }
 
@@ -326,7 +344,10 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
         collected catch |err| recordScanError(ctx, node.path, name, err);
     }
     noteFileMtime(node, os_stat);
-    if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
+    if (ctx.projects and os_stat.nlink > 1) {
+        ctx.hardlinks.recordOwner(inodeKey(os_stat.dev, os_stat.ino), node, size) catch |err|
+            recordScanError(ctx, node.path, name, err);
+    } else if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
         node.addSize(size);
     }
     node.addFile();

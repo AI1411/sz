@@ -229,6 +229,7 @@ pub fn scan(
     }
 
     // DirEntry ツリーを結果用アロケータへ写す。スキャン用アリーナは defer で捨てる。
+    if (options.projects) hardlinks.chargeOwners();
     const root_entry = try buildDirEntry(allocator, root_node, 0);
     const perm_errors = ctx.perm_errors.load(.monotonic);
     const skip_errors = ctx.skip_errors.load(.monotonic);
