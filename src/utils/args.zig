@@ -19,6 +19,7 @@ pub const Output = union(enum) {
     quiet,
     compare: []const u8,
     save: []const u8,
+    budget: []const u8,
     json,
     csv,
     interactive,
@@ -147,6 +148,7 @@ fn rejectDuplicate(option: []const u8) !void {
 const Parser = struct {
     path: []const u8 = default_path,
     paths: Paths = .{},
+    budget: ?[]const u8 = null,
     files: bool = false,
     group_by: ?Output = null,
     growth_limit: ?u64 = null,
@@ -370,6 +372,9 @@ const Parser = struct {
             try takeFlag(name, inline_value, &self.json);
         } else if (std.mem.eql(u8, name, "--csv")) {
             try takeFlag(name, inline_value, &self.csv);
+        } else if (std.mem.eql(u8, name, "--budget")) {
+            if (self.budget != null) return rejectDuplicate(name);
+            self.budget = try optionValue(argv, index, name, inline_value, "JSON file");
         } else if (std.mem.eql(u8, name, "--save")) {
             try self.takeSave(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--apparent")) {
@@ -432,6 +437,7 @@ const Parser = struct {
             .output = if (validate) try resolveOutput(&.{
                 .{ .name = "--compare", .mode = if (self.compare_path) |path| .{ .compare = path } else null },
                 .{ .name = "--save", .mode = if (self.save_path) |path| .{ .save = path } else null },
+                .{ .name = "--budget", .mode = if (self.budget) |path| .{ .budget = path } else null },
                 .{ .name = "--json", .mode = if (self.json) .json else null },
                 .{ .name = "--csv", .mode = if (self.csv) .csv else null },
                 .{ .name = "--interactive", .mode = if (self.interactive) .interactive else null },
@@ -531,7 +537,7 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
         result.max_size_str = try allocator.dupe(u8, s);
     }
     switch (result.output) {
-        .save, .compare => |*path| path.* = try allocator.dupe(u8, path.*),
+        .save, .compare, .budget => |*path| path.* = try allocator.dupe(u8, path.*),
         else => {},
     }
     if (result.older_str) |s| {

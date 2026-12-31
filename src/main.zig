@@ -1,3 +1,4 @@
+const budget = @import("budget.zig");
 const std = @import("std");
 const args_mod = @import("utils/args.zig");
 const scanner = @import("scanner/parallel.zig");
@@ -42,6 +43,7 @@ const help_text =
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
     \\      --files            Largest files across all directories (-t N)
+    \\      --budget <JSON>    Check relative directory size limits
     \\      --group-by <MODE>  Group by cache name (cache) or file extension (ext)
     \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
@@ -181,6 +183,10 @@ fn run() !void {
         };
     }
 
+    const rules = if (parsed.output == .budget) budget.load(allocator, parsed.output.budget) catch |err| {
+        reportLabeled("sz: invalid budget '", parsed.output.budget, err);
+        std.process.exit(1);
+    } else &.{};
     const filters = Filters{ .min = parsed.min_size, .max = parsed.max_size, .days = older_days };
     if (parsed.output == .multiple) {
         const rows = try allocator.alloc(ranking_mod.Row, parsed.paths.len);
@@ -225,6 +231,17 @@ fn run() !void {
     switch (parsed.output) {
         .multiple => unreachable,
         .quiet => {},
+        .budget => {
+            var passed = true;
+            for (rules) |rule| {
+                const measured = try measureBudget(&parsed, filters, &filtered_root, rule);
+                if (!try budget.check(&stdout_writer.interface, rule, measured)) passed = false;
+            }
+            if (!passed) {
+                try stdout_writer.interface.flush();
+                std.process.exit(1);
+            }
+        },
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
         .ext => try reports.renderExtensions(&stdout_writer.interface, extensions.groups.values(), filtered_root.total_size),
         .files => try reports.render(ranking.heap.items, use_color),
@@ -309,18 +326,28 @@ const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
 const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
 
 fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, file_report: ?*ranking_mod.FileReport) !Scan {
+    return scanWithOptions(allocator, parsed, path, filters, file_report, .{});
+}
+
+const Subtree = struct {
+    name: ?[]const u8 = null,
+    all_files: bool = false,
+};
+
+fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, file_report: ?*ranking_mod.FileReport, subtree: Subtree) !Scan {
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     var result = scanner.scan(allocator, path, .{
         .follow_symlinks = parsed.follow_links,
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
+        .root_name = subtree.name,
         .file_report = file_report,
         .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
-        .only_patterns = parsed.onlyPatterns(),
+        .only_patterns = if (subtree.all_files) &.{} else parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
-    }) catch |err| switch (err) {
+    }) catch |err| if (subtree.name != null) return err else switch (err) {
         // スレッド起動失敗は scan 側が理由付きで出している。
         error.WorkerStartFailed => std.process.exit(1),
         else => {
@@ -370,6 +397,31 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
     );
 
     return .{ .result = result, .elapsed_ms = elapsed_ms };
+}
+
+// Each directory needs its own hardlink set. A sibling can own the bytes
+// in the global scan even if the budgeted directory also contains the file.
+fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const types.DirEntry, rule: budget.Rule) !?u64 {
+    const entry = budget.find(root, rule.path) orelse return null;
+    if (entry == root) return root.total_size;
+    if (!parsed.cross_mount and entry.dev != root.dev) return null;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const path = try std.fs.path.join(scratch.allocator(), &.{ parsed.path, rule.path });
+    var subtree = Subtree{ .name = entry.nameSlice() };
+    const pattern = @import("pattern");
+    if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), root.nameSlice())) subtree.all_files = true;
+    var parts = std.mem.splitScalar(u8, rule.path, '/');
+    while (parts.next()) |part| {
+        if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), part)) subtree.all_files = true;
+    }
+    const scan = scanWithOptions(scratch.allocator(), parsed, path, filters, null, subtree) catch |err| {
+        reportCannotAccess(path, err);
+        return null;
+    };
+    const measured = scan.result.root;
+    if (scanIsIncomplete(scan.result) or entry.dev != measured.dev or entry.ino != measured.ino) return null;
+    return measured.total_size;
 }
 
 fn checkLimit(parsed: *const args_mod.Args, total: u64) void {

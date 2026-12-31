@@ -12,6 +12,8 @@ const jobs_limit = @import("jobs");
 const error_text = @import("error_text");
 
 pub const ScanOptions = struct {
+    /// Subtree rescans match --only against the original entry, including link names.
+    root_name: ?[]const u8 = null,
     /// シンボリックリンクを追跡するか（デフォルト: 追跡しない）
     follow_symlinks: bool = false,
     /// マウントポイントを越えてスキャンするか（デフォルト: 越えない）
@@ -140,7 +142,7 @@ pub fn scan(
     defer if (!root_handed_off) root_dir.close();
 
     const root_stat = try posix.fstat(root_dir.fd);
-    const basename = std.fs.path.basename(real_path);
+    const basename = options.root_name orelse std.fs.path.basename(real_path);
     const root_name = if (basename.len == 0) "." else basename;
 
     // 結果の DirEntry だけを呼び出し側のアロケータに書く。

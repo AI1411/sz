@@ -133,6 +133,32 @@ test "ranking considers every linked path while the limit counts an inode once" 
     try expect(contains(out, "/a/link"));
 }
 
+test "directory budgets report every limit and fail closed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try tmp.dir.makePath("dist/app/js");
+    try tmp.dir.writeFile(.{ .sub_path = "dist/app/js/main", .data = "1234" });
+    try std.posix.linkat(tmp.dir.fd, "dist/app/js/main", tmp.dir.fd, "dist/link", 0);
+    const args: []const []const u8 = &.{ "-j1", "--budget=config.json", "dist" };
+    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = 
+        \\{"app/js":"4B",".":"1MB"}
+    });
+    const ok = try run(alloc, tmp.dir, args, 0);
+    try expect(contains(ok, "4 / 4 bytes  OK"));
+    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = 
+        \\{"app/js":"3B","images":"1MB"}
+    });
+    const fail = try run(alloc, tmp.dir, args, 1);
+    try expect(contains(fail, "OVER") and contains(fail, "missing"));
+    for ([_][]const u8{ "{}", "{\"..\":\"2B\"}", "{\"app\":1}", "{\"app\":\"x\"}", "{\".\":\"1\",\".\":\"2\"}" }) |data| {
+        try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = data });
+        _ = try run(alloc, tmp.dir, args, 1);
+    }
+}
+
 test "extension groups fold case, filter per file and charge links once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -152,4 +178,32 @@ test "extension groups fold case, filter per file and charge links once" {
     try before(out, "(none)", ".zip");
     const empty = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "ext", "--min=5" }, 0);
     try expect(contains(empty, "No matching"));
+}
+
+test "budget preserves display filters when an ancestor matches only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("app/small");
+    try tmp.dir.writeFile(.{ .sub_path = "app/small/f", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "app/f", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "limits", .data = "{\"app\":\"6\"}" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--budget=limits", "--only=app", "--min=4" }, 1);
+    try expect(contains(out, "8 / 6 bytes  OVER"));
+}
+
+test "budget on a symlink uses its display name for only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makeDir("dist");
+    try tmp.dir.makeDir("app");
+    try tmp.dir.symLink("../app", "dist/link", .{});
+    try tmp.dir.writeFile(.{ .sub_path = "app/app", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "app/other", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "limits", .data = "{\"link\":\"3\"}" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "-L", "--budget=limits", "--only=app", "dist" }, 0);
+    try expect(contains(out, "3 / 3 bytes  OK"));
 }
