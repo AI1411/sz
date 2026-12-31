@@ -26,6 +26,7 @@ pub const Output = union(enum) {
     flat,
     files,
     cache,
+    ext,
     multiple,
 };
 
@@ -149,7 +150,7 @@ const Parser = struct {
     paths: Paths = .{},
     budget: ?[]const u8 = null,
     files: bool = false,
-    cache: bool = false,
+    group_by: ?Output = null,
     growth_limit: ?u64 = null,
     depth: u32 = default_depth,
     depth_set: bool = false,
@@ -385,13 +386,12 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "--files")) {
             try takeFlag(name, inline_value, &self.files);
         } else if (std.mem.eql(u8, name, "--group-by")) {
-            if (self.cache) return rejectDuplicate(name);
+            if (self.group_by != null) return rejectDuplicate(name);
             const group = try optionValue(argv, index, name, inline_value, "group name");
-            if (!std.mem.eql(u8, group, "cache")) {
-                std.debug.print("error: --group-by expects cache\n", .{});
+            self.group_by = if (std.mem.eql(u8, group, "cache")) .cache else if (std.mem.eql(u8, group, "ext")) .ext else {
+                std.debug.print("error: --group-by expects cache or ext\n", .{});
                 return error.InvalidArgument;
-            }
-            self.cache = true;
+            };
         } else if (std.mem.eql(u8, name, "--assert-growth")) {
             if (self.growth_limit != null) return rejectDuplicate(name);
             const value = try optionValue(argv, index, name, inline_value, "size argument");
@@ -443,7 +443,7 @@ const Parser = struct {
                 .{ .name = "--interactive", .mode = if (self.interactive) .interactive else null },
                 .{ .name = "--flat", .mode = if (self.flat) .flat else null },
                 .{ .name = "--files", .mode = if (self.files) .files else null },
-                .{ .name = "--group-by", .mode = if (self.cache) .cache else null },
+                .{ .name = "--group-by", .mode = self.group_by },
                 .{ .name = "multiple paths", .mode = if (self.paths.len > 1) .multiple else null },
             }, if (self.assert_max_str != null) .quiet else .tree) else .tree,
             .min_size = if (validate) try parseSize(self.min_size_str) else null,

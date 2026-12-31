@@ -25,7 +25,7 @@ pub const ScanOptions = struct {
     /// ファイル名は大文字小文字を区別しない。ディレクトリ名が一致したときは中身を全て集計する。
     only_patterns: []const []const u8 = &.{},
     cache_names: []const []const u8 = &.{},
-    ranking: ?*@import("ranking.zig").Ranking = null,
+    file_report: ?*@import("ranking.zig").FileReport = null,
     /// --exclude / --preset dev。一致したディレクトリは走査しない。
     /// そのサイズ・件数・配下ファイルの更新時刻は合計に含めない。
     exclude_patterns: []const []const u8 = &.{},
@@ -191,7 +191,7 @@ pub fn scan(
         .cross_mount = options.cross_mount,
         .apparent = options.apparent,
         .only_patterns = options.only_patterns,
-        .ranking = options.ranking,
+        .file_report = options.file_report,
         .cache_names = options.cache_names,
         .exclude_patterns = options.exclude_patterns,
         .hardlinks = &hardlinks,
