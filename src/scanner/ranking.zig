@@ -50,7 +50,11 @@ pub const Ranking = struct {
 };
 
 pub const FileReport = struct {
-    target: union(enum) { files: *Ranking, ext: *Extensions },
+    target: union(enum) {
+        files: *Ranking,
+        ext: *Extensions,
+        duplicates: *@import("duplicates.zig").Candidates,
+    },
     min: u64,
     max: u64,
     older_than: ?i64,
