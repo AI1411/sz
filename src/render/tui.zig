@@ -1456,6 +1456,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 errdefer pending.deinit();
                 const fresh = try pending.allocator().create(types.DirEntry);
                 fresh.* = rescan.read(pending.allocator(), base_path) catch |err| {
+                    if (err == error.LimitExceeded) return err;
                     pending.deinit();
                     const msg = try std.fmt.bufPrint(&state.status_buf, "Rescan failed: {s}", .{@errorName(err)});
                     state.status_len = msg.len;
