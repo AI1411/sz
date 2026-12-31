@@ -326,6 +326,14 @@ const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
 const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
 
 fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, file_report: ?*ranking_mod.FileReport) !Scan {
+    return scanWithOptions(allocator, parsed, path, filters, file_report, .{});
+}
+
+const Subtree = struct {
+    all_files: bool = false,
+};
+
+fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []const u8, filters: Filters, file_report: ?*ranking_mod.FileReport, subtree: Subtree) !Scan {
     const start_ms = std.time.milliTimestamp();
     // --exclude と --preset dev は走査前に渡す。一致したディレクトリは開かない。
     var result = scanner.scan(allocator, path, .{
@@ -335,7 +343,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .file_report = file_report,
         .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
-        .only_patterns = parsed.onlyPatterns(),
+        .only_patterns = if (subtree.all_files) &.{} else parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
     }) catch |err| switch (err) {
         // スレッド起動失敗は scan 側が理由付きで出している。
@@ -398,14 +406,14 @@ fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const ty
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const path = try std.fs.path.join(scratch.allocator(), &.{ parsed.path, rule.path });
-    var options = parsed.*;
+    var subtree = Subtree{};
     const pattern = @import("pattern");
-    if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), root.nameSlice())) options.only_count = 0;
+    if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), root.nameSlice())) subtree.all_files = true;
     var parts = std.mem.splitScalar(u8, rule.path, '/');
     while (parts.next()) |part| {
-        if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), part)) options.only_count = 0;
+        if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), part)) subtree.all_files = true;
     }
-    const scan = try scanPath(scratch.allocator(), &options, path, filters, null);
+    const scan = try scanWithOptions(scratch.allocator(), parsed, path, filters, null, subtree);
     const measured = scan.result.root;
     if (scanIsIncomplete(scan.result) or entry.dev != measured.dev or entry.ino != measured.ino) return null;
     return measured.total_size;

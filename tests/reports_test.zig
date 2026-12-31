@@ -179,3 +179,16 @@ test "extension groups fold case, filter per file and charge links once" {
     const empty = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "ext", "--min=5" }, 0);
     try expect(contains(empty, "No matching"));
 }
+
+test "budget preserves display filters when an ancestor matches only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("app/small");
+    try tmp.dir.writeFile(.{ .sub_path = "app/small/f", .data = "123" });
+    try tmp.dir.writeFile(.{ .sub_path = "app/f", .data = "12345" });
+    try tmp.dir.writeFile(.{ .sub_path = "limits", .data = "{\"app\":\"6\"}" });
+    const out = try run(arena.allocator(), tmp.dir, &.{ "--budget=limits", "--only=app", "--min=4" }, 1);
+    try expect(contains(out, "8 / 6 bytes  OVER"));
+}
