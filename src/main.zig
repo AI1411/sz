@@ -278,7 +278,7 @@ fn run() !void {
             });
         },
         .interactive => {
-            tui.run(allocator, &filtered_root, parsed.path) catch |err| switch (err) {
+            tui.run(allocator, &filtered_root, parsed.path, Rescan{ .parsed = &parsed, .filters = filters }) catch |err| switch (err) {
                 error.NotATerminal => {
                     std.debug.print("{s}", .{tui.interactive_requires_terminal_message});
                     std.process.exit(1);
@@ -305,6 +305,17 @@ fn run() !void {
     exitIfScanIncomplete(result);
 }
 
+const Rescan = struct {
+    parsed: *const args_mod.Args,
+    filters: Filters,
+
+    pub fn read(self: Rescan, allocator: std.mem.Allocator, path: []const u8) !types.DirEntry {
+        const scan = try scanPath(allocator, self.parsed, path, self.filters, null);
+        if (scan.result.perm_errors != 0 or scan.result.skip_errors != 0) return error.IncompleteScan;
+        return scan.result.root;
+    }
+};
+
 const Filters = struct { min: ?u64, max: ?u64, days: ?u32 };
 const Scan = struct { result: types.ScanResult, elapsed_ms: i64 };
 
@@ -320,7 +331,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
-    }) catch |err| switch (err) {
+    }) catch |err| if (parsed.output == .interactive) return err else switch (err) {
         // スレッド起動失敗は scan 側が理由付きで出している。
         error.WorkerStartFailed => std.process.exit(1),
         else => {

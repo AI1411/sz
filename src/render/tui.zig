@@ -1115,6 +1115,15 @@ fn writeFit(writer: anytype, col: *usize, cols: usize, text: []const u8) !void {
     col.* += written + 1;
 }
 
+fn writeGrowth(writer: anytype, col: *usize, cols: usize, state: *const State, entry: *const types.DirEntry) !void {
+    const baseline = &state.sort_cache.baseline;
+    if (baseline.count() == 0) return;
+    const delta = growth(entry, baseline);
+    var buf: [16]u8 = undefined;
+    try writeFit(writer, col, cols, if (delta < 0) " -" else if (delta > 0) " +" else " ");
+    try writeFit(writer, col, cols, size_fmt.fmt(&buf, @intCast(@abs(delta))));
+}
+
 fn writeSized(writer: anytype, col: *usize, cols: usize, size_str: []const u8) !void {
     const width = size_fmt.display_width;
     if (size_str.len < width) {
@@ -1166,7 +1175,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
     var header_buf: [160]u8 = undefined;
     const keys = std.fmt.bufPrint(
         &header_buf,
-        "  [↑↓/jk] nav [Enter] expand [←→] drill [s] sort:{s} [d] del [q/^C] quit",
+        "  [r] rescan [s] sort:{s} [q/^C] quit [d] del [Enter] expand [←→] drill [jk] nav",
         .{state.sort_mode.label()},
     ) catch "  [q/^C] quit";
     try writeFit(writer, &col, term.cols, keys);
@@ -1188,6 +1197,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
     col = 0;
     try writeFit(writer, &col, term.cols, "  ");
     try writeSized(writer, &col, term.cols, root_size_str);
+    try writeGrowth(writer, &col, term.cols, state, root);
     try writeFit(writer, &col, term.cols, "  ");
     try writeFit(writer, &col, term.cols, root.nameSlice());
     try writer.writeByte('\n');
@@ -1223,6 +1233,7 @@ fn render(writer: anytype, state: *const State, list: []const Item, term: TermSi
         try writeFit(writer, &col, term.cols, connector);
         try writeFit(writer, &col, term.cols, indicator);
         try writeSized(writer, &col, term.cols, size_str);
+        try writeGrowth(writer, &col, term.cols, state, item.entry);
         try writeFit(writer, &col, term.cols, "  ");
         try writeFit(writer, &col, term.cols, item.entry.nameSlice());
         if (is_cursor) {
@@ -1309,7 +1320,7 @@ fn getTerminalRows() usize {
 /// TUIモードを起動してユーザー操作を処理する。
 /// `root` はスキャン済みの DirEntry ルート。
 /// `scan_path` はスキャン対象パス (絶対・相対どちらでも可)。
-pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path: []const u8) !void {
+pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path: []const u8, rescan: anytype) !void {
     // スキャンパスを絶対パスに解決 (失敗時はそのまま使う)
     var base_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const base_path = std.fs.cwd().realpath(scan_path, &base_path_buf) catch scan_path;
@@ -1324,7 +1335,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
     // 代替スクリーンに入る。終了時に起動前の画面へ戻すため、ここでは主画面を消さない。
     try std.fs.File.stdout().writeAll(esc.enter_screen);
 
-    var state = try State.init(allocator, root, base_path);
+    var active = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer active.deinit();
+    var state = try State.init(std.heap.smp_allocator, root, base_path);
     defer state.deinit();
 
     // フレームバッファ: 1フレーム分の出力を溜めてから一括出力することでちらつきを防ぐ
@@ -1401,7 +1414,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 if (list.len == 0) continue;
                 const item = list[state.cursor];
                 if (item.entry.children.len == 0) continue;
-                try state.root_stack.append(allocator, item.entry);
+                try state.root_stack.append(state.allocator, item.entry);
                 state.cursor = 0;
                 state.expanded.clearRetainingCapacity();
                 state.invalidateItems();
@@ -1418,8 +1431,9 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
             },
 
             .sort => {
-                // ソートモードをサイクル: size → name → files → size
+                // ソートモードをサイクル: size → name → files → growth → size
                 state.sort_mode = state.sort_mode.next();
+                if (state.sort_mode == .growth and state.sort_cache.baseline.count() == 0) state.sort_mode = .size;
                 state.cursor = 0;
                 state.invalidateItems();
             },
@@ -1431,7 +1445,24 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 }
             },
 
-            .rescan, .confirm_yes, .confirm_no, .escape, .unknown => {},
+            .rescan => {
+                var pending = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                errdefer pending.deinit();
+                const fresh = try pending.allocator().create(types.DirEntry);
+                fresh.* = rescan.read(pending.allocator(), base_path) catch |err| {
+                    pending.deinit();
+                    const msg = try std.fmt.bufPrint(&state.status_buf, "Rescan failed: {s}", .{@errorName(err)});
+                    state.status_len = msg.len;
+                    continue;
+                };
+                const next = try state.refreshed(fresh);
+                state.deinit();
+                active.deinit();
+                active = pending;
+                state = next;
+            },
+
+            .confirm_yes, .confirm_no, .escape, .unknown => {},
         }
     }
 }
@@ -2631,4 +2662,22 @@ test "rescan matches paths after reordering and keeps expanded selection" {
     try std.testing.expectEqualStrings("b", list[1].entry.nameSlice());
     try std.testing.expectEqual(@as(i128, -1), growth(&after[1], &next.sort_cache.baseline));
     try std.testing.expectEqual(@as(i128, 2), growth(&after[2], &next.sort_cache.baseline));
+}
+
+test "rescan uses the most recent scan and recovers when the drilled path disappears" {
+    var children = [_]types.DirEntry{makeEntry("app", 7, &.{})};
+    const root = makeEntry("root", 7, &children);
+    var first = try State.init(std.testing.allocator, &root, "/root");
+    defer first.deinit();
+    try first.root_stack.append(first.allocator, &children[0]);
+    const empty = makeEntry("root", 0, &.{});
+    var second = try first.refreshed(&empty);
+    defer second.deinit();
+    try std.testing.expectEqual(&empty, second.currentRoot());
+    var third = try second.refreshed(&root);
+    defer third.deinit();
+    var output: std.ArrayList(u8) = .{};
+    defer output.deinit(std.testing.allocator);
+    try render(output.writer(std.testing.allocator), &third, try third.visibleItems(), .{ .cols = 100, .rows = 24 });
+    try std.testing.expect(std.mem.indexOf(u8, output.items, "+7") != null);
 }
