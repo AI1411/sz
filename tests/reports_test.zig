@@ -153,3 +153,27 @@ test "extension groups fold case, filter per file and charge links once" {
     const empty = try run(arena.allocator(), tmp.dir, &.{ "--group-by", "ext", "--min=5" }, 0);
     try expect(contains(empty, "No matching"));
 }
+
+test "duplicate report verifies content and collapses aliases" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try tmp.dir.makeDir("sub");
+    for ([_][]const u8{ "a", "b", "sub/c" }) |path|
+        try tmp.dir.writeFile(.{ .sub_path = path, .data = "abcd" });
+    try tmp.dir.writeFile(.{ .sub_path = "different", .data = "abce" });
+    try std.posix.linkat(tmp.dir.fd, "a", tmp.dir.fd, "hard", 0);
+    try tmp.dir.symLink("a", "sym", .{});
+    const out = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--min=4" }, 0);
+    try expect(contains(out, "3 copies  8 duplicate bytes"));
+    try expect(contains(out, "Duplicate total: 8 bytes"));
+    try before(out, "/a\n", "/b\n");
+    try expect(!contains(out, "different") and !contains(out, "/hard") and !contains(out, "/sym"));
+    const filtered = try run(alloc, tmp.dir, &.{ "--duplicates", "--exclude=sub" }, 0);
+    try expect(contains(filtered, "Duplicate total: 4 bytes"));
+    const empty = try run(alloc, tmp.dir, &.{ "--duplicates", "--min=5" }, 0);
+    try expect(contains(empty, "Duplicate total: 0 bytes"));
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "--files" }, 1);
+}
