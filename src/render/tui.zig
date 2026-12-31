@@ -166,13 +166,15 @@ const SortMode = enum {
     size,
     name,
     file_count,
+    growth,
 
     /// 次のソートモードにサイクルする
     fn next(self: SortMode) SortMode {
         return switch (self) {
             .size => .name,
             .name => .file_count,
-            .file_count => .size,
+            .file_count => .growth,
+            .growth => .size,
         };
     }
 
@@ -182,6 +184,7 @@ const SortMode = enum {
             .size => "size",
             .name => "name",
             .file_count => "files",
+            .growth => "growth",
         };
     }
 };
@@ -198,6 +201,7 @@ const Key = enum {
     page_up,
     page_down,
     enter,
+    rescan,
     sort, // s: ソート切替
     delete, // d: 削除操作
     confirm_yes, // y: 削除確認ダイアログで「はい」
@@ -288,6 +292,7 @@ fn keyFromByte(b: u8) Key {
         0x03 => .ctrl_c,
         'q', 'Q' => .quit,
         '\r', '\n' => .enter,
+        'r', 'R' => .rescan,
         's', 'S' => .sort,
         'd', 'D' => .delete,
         'y', 'Y' => .confirm_yes,
@@ -459,17 +464,35 @@ fn sortedChildIndices(
     children: []const types.DirEntry,
     sort_mode: SortMode,
 ) ![]usize {
+    return sortedWithBaseline(allocator, children, sort_mode, null);
+}
+
+const Baseline = std.AutoHashMapUnmanaged(*const types.DirEntry, u64);
+
+fn growth(entry: *const types.DirEntry, baseline: ?*const Baseline) i128 {
+    const before = if (baseline) |sizes| sizes.get(entry) orelse 0 else 0;
+    return @as(i128, entry.total_size) - before;
+}
+
+fn sortedWithBaseline(
+    allocator: std.mem.Allocator,
+    children: []const types.DirEntry,
+    sort_mode: SortMode,
+    baseline: ?*const Baseline,
+) ![]usize {
     const indices = try allocator.alloc(usize, children.len);
     for (indices, 0..) |*idx, i| idx.* = i;
 
     const SortCtx = struct {
         children: []const types.DirEntry,
         mode: SortMode,
+        baseline: ?*const Baseline,
 
         fn lessThan(ctx: @This(), a: usize, b: usize) bool {
             const ca = ctx.children[a];
             const cb = ctx.children[b];
             return switch (ctx.mode) {
+                .growth => growth(&ctx.children[a], ctx.baseline) > growth(&ctx.children[b], ctx.baseline),
                 .size => ca.total_size > cb.total_size,
                 .name => std.mem.lessThan(u8, ca.nameSlice(), cb.nameSlice()),
                 .file_count => ca.file_count > cb.file_count,
@@ -477,7 +500,7 @@ fn sortedChildIndices(
         }
     };
 
-    std.sort.block(usize, indices, SortCtx{ .children = children, .mode = sort_mode }, SortCtx.lessThan);
+    std.sort.block(usize, indices, SortCtx{ .children = children, .mode = sort_mode, .baseline = baseline }, SortCtx.lessThan);
     return indices;
 }
 
@@ -566,12 +589,14 @@ fn writeExpandedPath(list: []const Item, index: usize, w: anytype) !void {
 
 /// ディレクトリごとのソート済み子インデックス。ソートモードが変わるまで残す。
 const SortCache = struct {
+    baseline: Baseline = .{},
     mode: SortMode = .size,
     entries: std.AutoHashMap(usize, []usize),
 
     fn deinit(self: *SortCache, allocator: std.mem.Allocator) void {
         self.clear(allocator);
         self.entries.deinit();
+        self.baseline.deinit(allocator);
     }
 
     fn clear(self: *SortCache, allocator: std.mem.Allocator) void {
@@ -592,7 +617,7 @@ const SortCache = struct {
         }
         const key = @intFromPtr(entry);
         if (self.entries.get(key)) |cached| return cached;
-        const indices = try sortedChildIndices(allocator, entry.children, mode);
+        const indices = try sortedWithBaseline(allocator, entry.children, mode, &self.baseline);
         errdefer allocator.free(indices);
         try self.entries.put(key, indices);
         return indices;
@@ -638,6 +663,45 @@ const State = struct {
             .scan_base_path = scan_base_path,
             .sort_cache = .{ .entries = std.AutoHashMap(usize, []usize).init(allocator) },
         };
+    }
+
+    // Match siblings by name. Preserve navigation without retaining pointers
+    // into the previous scan arena.
+    fn restoreTree(self: *State, old: *const State, previous: *const types.DirEntry, current: *const types.DirEntry, selected: ?*const types.DirEntry, restored: *?*const types.DirEntry) !void {
+        try self.sort_cache.baseline.put(self.allocator, current, previous.total_size);
+        if (previous == selected) restored.* = current;
+        if (old.expanded.contains(@intFromPtr(previous))) try self.expanded.put(@intFromPtr(current), {});
+        const depth = self.root_stack.items.len;
+        if (depth < old.root_stack.items.len and previous == old.root_stack.items[depth])
+            try self.root_stack.append(self.allocator, current);
+
+        if (current.children.len == 0 or previous.children.len == 0) return;
+        var siblings = std.StringHashMap(*const types.DirEntry).init(self.allocator);
+        defer siblings.deinit();
+        for (previous.children) |*child| {
+            if (!old.deleted.contains(@intFromPtr(child))) try siblings.put(child.nameSlice(), child);
+        }
+        for (current.children) |*child| {
+            const before = siblings.get(child.nameSlice()) orelse continue;
+            try self.restoreTree(old, before, child, selected, restored);
+        }
+    }
+
+    fn refreshed(self: *State, root: *const types.DirEntry) !State {
+        const list = try self.visibleItems();
+        const selected = if (self.cursor < list.len) list[self.cursor].entry else null;
+        var next = try State.init(self.allocator, root, self.scan_base_path);
+        errdefer next.deinit();
+        next.sort_mode = self.sort_mode;
+        var restored: ?*const types.DirEntry = null;
+        try next.restoreTree(self, self.root_stack.items[0], root, selected, &restored);
+        for (try next.visibleItems(), 0..) |item, index| {
+            if (item.entry == restored) {
+                next.cursor = index;
+                break;
+            }
+        }
+        return next;
     }
 
     fn clearStatus(self: *State) void {
@@ -1367,7 +1431,7 @@ pub fn run(allocator: std.mem.Allocator, root: *const types.DirEntry, scan_path:
                 }
             },
 
-            .confirm_yes, .confirm_no, .escape, .unknown => {},
+            .rescan, .confirm_yes, .confirm_no, .escape, .unknown => {},
         }
     }
 }
@@ -1515,7 +1579,8 @@ test "sortedChildIndices: name ascending" {
 test "SortMode: next cycles correctly" {
     try std.testing.expectEqual(SortMode.name, SortMode.size.next());
     try std.testing.expectEqual(SortMode.file_count, SortMode.name.next());
-    try std.testing.expectEqual(SortMode.size, SortMode.file_count.next());
+    try std.testing.expectEqual(SortMode.growth, SortMode.file_count.next());
+    try std.testing.expectEqual(SortMode.size, SortMode.growth.next());
 }
 
 test "State: init and currentRoot" {
@@ -2544,4 +2609,26 @@ test "regression #97: readKey returns each buffered key and finishes a split ESC
     try posix.dup2(saved_in, STDIN_FD);
     posix.close(saved_in);
     restored_in = true;
+}
+
+test "rescan matches paths after reordering and keeps expanded selection" {
+    var before = [_]types.DirEntry{ makeEntry("a", 9, &.{}), makeEntry("b", 1, &.{}) };
+    var dirs = [_]types.DirEntry{makeEntry("project", 10, &before)};
+    const root = makeEntry("root", 10, &dirs);
+    var old = try State.init(std.testing.allocator, &root, "/root");
+    defer old.deinit();
+    try old.expanded.put(@intFromPtr(&dirs[0]), {});
+    old.cursor = 1;
+    old.sort_mode = .growth;
+    var after = [_]types.DirEntry{ makeEntry("b", 10, &.{}), makeEntry("a", 8, &.{}), makeEntry("c", 2, &.{}) };
+    var fresh = [_]types.DirEntry{makeEntry("project", 20, &after)};
+    const updated = makeEntry("root", 20, &fresh);
+    var next = try old.refreshed(&updated);
+    defer next.deinit();
+    const list = try next.visibleItems();
+    try std.testing.expectEqual(@as(usize, 4), list.len);
+    try std.testing.expectEqualStrings("a", list[next.cursor].entry.nameSlice());
+    try std.testing.expectEqualStrings("b", list[1].entry.nameSlice());
+    try std.testing.expectEqual(@as(i128, -1), growth(&after[1], &next.sort_cache.baseline));
+    try std.testing.expectEqual(@as(i128, 2), growth(&after[2], &next.sort_cache.baseline));
 }
