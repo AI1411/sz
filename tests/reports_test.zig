@@ -141,7 +141,8 @@ test "directory budgets report every limit and fail closed" {
     const alloc = arena.allocator();
     try tmp.dir.makePath("dist/app/js");
     try tmp.dir.writeFile(.{ .sub_path = "dist/app/js/main", .data = "1234" });
-    const args: []const []const u8 = &.{ "--budget=config.json", "dist" };
+    try std.posix.linkat(tmp.dir.fd, "dist/app/js/main", tmp.dir.fd, "dist/link", 0);
+    const args: []const []const u8 = &.{ "-j1", "--budget=config.json", "dist" };
     try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = 
         \\{"app/js":"4B",".":"1MB"}
     });

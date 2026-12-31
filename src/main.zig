@@ -226,7 +226,12 @@ fn run() !void {
         .multiple => unreachable,
         .quiet => {},
         .budget => {
-            if (!try budget.check(&stdout_writer.interface, rules, &filtered_root)) {
+            var passed = true;
+            for (rules) |rule| {
+                const measured = try measureBudget(&parsed, filters, &filtered_root, rule);
+                if (!try budget.check(&stdout_writer.interface, rule, measured)) passed = false;
+            }
+            if (!passed) {
                 try stdout_writer.interface.flush();
                 std.process.exit(1);
             }
@@ -375,6 +380,27 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
     );
 
     return .{ .result = result, .elapsed_ms = elapsed_ms };
+}
+
+// Each directory needs its own hardlink set. A sibling can own the bytes
+// in the global scan even if the budgeted directory also contains the file.
+fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const types.DirEntry, rule: budget.Rule) !?u64 {
+    const entry = budget.find(root, rule.path) orelse return null;
+    if (entry == root) return root.total_size;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const path = try std.fs.path.join(scratch.allocator(), &.{ parsed.path, rule.path });
+    var options = parsed.*;
+    const pattern = @import("pattern");
+    if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), root.nameSlice())) options.only_count = 0;
+    var parts = std.mem.splitScalar(u8, rule.path, '/');
+    while (parts.next()) |part| {
+        if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), part)) options.only_count = 0;
+    }
+    const scan = try scanPath(scratch.allocator(), &options, path, filters, null);
+    const measured = scan.result.root;
+    if (scanIsIncomplete(scan.result) or entry.dev != measured.dev or entry.ino != measured.ino) return null;
+    return measured.total_size;
 }
 
 fn checkLimit(parsed: *const args_mod.Args, total: u64) void {

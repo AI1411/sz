@@ -28,8 +28,8 @@ pub fn load(arena: std.mem.Allocator, path: []const u8) ![]const Rule {
     return rules;
 }
 
-fn find(root: *const DirEntry, path: []const u8) ?u64 {
-    if (std.mem.eql(u8, path, ".")) return root.total_size;
+pub fn find(root: *const DirEntry, path: []const u8) ?*const DirEntry {
+    if (std.mem.eql(u8, path, ".")) return root;
     var current = root;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -37,21 +37,16 @@ fn find(root: *const DirEntry, path: []const u8) ?u64 {
             if (std.mem.eql(u8, child.nameSlice(), part)) break child;
         } else return null;
     }
-    return current.total_size;
+    return current;
 }
 
-pub fn check(writer: *std.Io.Writer, rules: []const Rule, root: *const DirEntry) !bool {
-    var passed = true;
-    for (rules) |rule| {
-        try term_safe.write(writer, rule.path);
-        if (find(root, rule.path)) |bytes| {
-            const ok = bytes <= rule.limit;
-            try writer.print("  {d} / {d} bytes  {s}\n", .{ bytes, rule.limit, if (ok) "OK" else "OVER" });
-            passed = passed and ok;
-        } else {
-            try writer.print("  missing / {d} bytes\n", .{rule.limit});
-            passed = false;
-        }
-    }
-    return passed;
+pub fn check(writer: *std.Io.Writer, rule: Rule, measured: ?u64) !bool {
+    try term_safe.write(writer, rule.path);
+    const bytes = measured orelse {
+        try writer.print("  missing / {d} bytes\n", .{rule.limit});
+        return false;
+    };
+    const ok = bytes <= rule.limit;
+    try writer.print("  {d} / {d} bytes  {s}\n", .{ bytes, rule.limit, if (ok) "OK" else "OVER" });
+    return ok;
 }
