@@ -342,6 +342,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .jobs = parsed.jobs,
         .file_report = file_report,
         .projects = parsed.output == .project,
+        .stable_hardlinks = parsed.output == .interactive,
         .cache_names = if (parsed.output == .cache or parsed.output == .project) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
