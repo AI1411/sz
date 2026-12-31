@@ -23,6 +23,7 @@ pub const Output = union(enum) {
     csv,
     interactive,
     flat,
+    duplicates,
     files,
     cache,
     ext,
@@ -147,6 +148,7 @@ fn rejectDuplicate(option: []const u8) !void {
 const Parser = struct {
     path: []const u8 = default_path,
     paths: Paths = .{},
+    duplicates: bool = false,
     files: bool = false,
     group_by: ?Output = null,
     growth_limit: ?u64 = null,
@@ -378,6 +380,8 @@ const Parser = struct {
             try self.takeOlder(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--assert-max")) {
             try self.takeAssertMax(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--duplicates")) {
+            try takeFlag(name, inline_value, &self.duplicates);
         } else if (std.mem.eql(u8, name, "--files")) {
             try takeFlag(name, inline_value, &self.files);
         } else if (std.mem.eql(u8, name, "--group-by")) {
@@ -436,6 +440,7 @@ const Parser = struct {
                 .{ .name = "--csv", .mode = if (self.csv) .csv else null },
                 .{ .name = "--interactive", .mode = if (self.interactive) .interactive else null },
                 .{ .name = "--flat", .mode = if (self.flat) .flat else null },
+                .{ .name = "--duplicates", .mode = if (self.duplicates) .duplicates else null },
                 .{ .name = "--files", .mode = if (self.files) .files else null },
                 .{ .name = "--group-by", .mode = self.group_by },
                 .{ .name = "multiple paths", .mode = if (self.paths.len > 1) .multiple else null },

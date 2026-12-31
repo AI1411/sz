@@ -316,6 +316,7 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
         // 順位はパス単位、容量の合計は inode 単位で判定する。
         const collected = switch (report.target) {
             .files => |ranking| ranking.consider(node.path, name, size),
+            .duplicates => |candidates| candidates.add(node.path, name, inodeKey(os_stat.dev, os_stat.ino), os_stat, size),
             .ext => |groups| groups.add(name, size, if (os_stat.nlink > 1) inodeKey(os_stat.dev, os_stat.ino) else null),
         };
         collected catch |err| recordScanError(ctx, node.path, name, err);
