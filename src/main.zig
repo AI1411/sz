@@ -347,7 +347,7 @@ fn scanWithOptions(allocator: std.mem.Allocator, parsed: *const args_mod.Args, p
         .apparent = parsed.apparent,
         .only_patterns = if (subtree.all_files) &.{} else parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),
-    }) catch |err| switch (err) {
+    }) catch |err| if (subtree.name != null) return err else switch (err) {
         // スレッド起動失敗は scan 側が理由付きで出している。
         error.WorkerStartFailed => std.process.exit(1),
         else => {
@@ -415,7 +415,10 @@ fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const ty
     while (parts.next()) |part| {
         if (pattern.matchAnyIgnoreCase(parsed.onlyPatterns(), part)) subtree.all_files = true;
     }
-    const scan = try scanWithOptions(scratch.allocator(), parsed, path, filters, null, subtree);
+    const scan = scanWithOptions(scratch.allocator(), parsed, path, filters, null, subtree) catch |err| {
+        reportCannotAccess(path, err);
+        return null;
+    };
     const measured = scan.result.root;
     if (scanIsIncomplete(scan.result) or entry.dev != measured.dev or entry.ino != measured.ino) return null;
     return measured.total_size;
