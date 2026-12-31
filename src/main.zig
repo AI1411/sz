@@ -42,7 +42,7 @@ const help_text =
     \\  -t, --top <N>          Max entries per directory (default: 10)
     \\  -j, --jobs <N>         Parallel worker count (default: min(CPU, 8), max 4x CPU or 256)
     \\      --files            Largest files across all directories (-t N)
-    \\      --group-by <MODE>  Group by cache name (cache) or file extension (ext)
+    \\      --group-by <MODE>  Group by cache, ext or project (Git cache totals)
     \\      --assert-growth SZ Exit 1 if total growth since --compare exceeds SZ
     \\      --flat             Flat display sorted by size
     \\  -L, --follow-links     Follow symbolic links
@@ -226,6 +226,11 @@ fn run() !void {
         .multiple => unreachable,
         .quiet => {},
         .cache => try reports.render(caches.rows[0..caches.len], use_color),
+        .project => {
+            var projects = reports.Projects{ .arena = allocator };
+            try projects.collect(&filtered_root, resolveAbsolute(allocator, parsed.path), null);
+            try reports.render(projects.rows.items, use_color);
+        },
         .ext => try reports.renderExtensions(&stdout_writer.interface, extensions.groups.values(), filtered_root.total_size),
         .files => try reports.render(ranking.heap.items, use_color),
         .compare => |cp| {
@@ -316,7 +321,8 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
         .cross_mount = parsed.cross_mount,
         .jobs = parsed.jobs,
         .file_report = file_report,
-        .cache_names = if (parsed.output == .cache) &reports.cache_names else &.{},
+        .projects = parsed.output == .project,
+        .cache_names = if (parsed.output == .cache or parsed.output == .project) &reports.cache_names else &.{},
         .apparent = parsed.apparent,
         .only_patterns = parsed.onlyPatterns(),
         .exclude_patterns = parsed.excludePatterns(),

@@ -102,10 +102,12 @@ fn inCache(names: []const []const u8, node: *const ScanNode, projects: bool) boo
     var found_cache = false;
     var current: ?*const ScanNode = node;
     while (current) |dir| : (current = dir.parent) {
+        if (projects and dir.git_root and found_cache) return true;
+        if (projects and dir.git_root) continue;
         for (names) |name| {
             if (std.mem.eql(u8, name, dir.name)) found_cache = true;
         }
-        if (found_cache and (!projects or dir.git_root)) return true;
+        if (found_cache and !projects) return true;
     }
     return false;
 }

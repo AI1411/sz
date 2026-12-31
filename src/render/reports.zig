@@ -64,3 +64,29 @@ pub fn renderExtensions(writer: *std.Io.Writer, groups: []@import("../scanner/ra
         try writer.writeByte('\n');
     }
 }
+
+pub const Projects = struct {
+    arena: std.mem.Allocator,
+    rows: std.ArrayList(Row) = .{},
+
+    pub fn collect(self: *Projects, dir: *const types.DirEntry, path: []const u8, parent: ?*Row) !void {
+        var local = Row{ .path = path, .size = 0 };
+        const owner = if (dir.git_root) &local else parent;
+        if (!dir.git_root) {
+            if (owner) |row| {
+                for (cache_names) |name| {
+                    if (std.mem.eql(u8, dir.nameSlice(), name)) {
+                        row.size += dir.total_size;
+                        return;
+                    }
+                }
+            }
+        }
+        for (dir.children) |*child| {
+            if (child.total_size == 0) continue;
+            const child_path = try std.fs.path.join(self.arena, &.{ path, child.nameSlice() });
+            try self.collect(child, child_path, owner);
+        }
+        if (local.size != 0) try self.rows.append(self.arena, local);
+    }
+};
