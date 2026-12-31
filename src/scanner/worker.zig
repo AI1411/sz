@@ -312,6 +312,7 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
     else
         0;
     if (ctx.file_report) |report| {
+        if (report.target == .duplicates and !ctx.cross_mount and os_stat.dev != ctx.root_dev) return;
         if (nameExcluded(ctx, name) or !report.matches(size, getStatMtime(os_stat))) return;
         // 順位はパス単位、容量の合計は inode 単位で判定する。
         const collected = switch (report.target) {
