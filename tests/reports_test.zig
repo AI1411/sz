@@ -220,6 +220,10 @@ test "duplicate report verifies content and collapses aliases" {
     try tmp.dir.writeFile(.{ .sub_path = "different", .data = "abce" });
     try std.posix.linkat(tmp.dir.fd, "a", tmp.dir.fd, "hard", 0);
     try tmp.dir.symLink("a", "sym", .{});
+    try tmp.dir.symLink("b", "alias", .{});
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--assert-max=16" }, 0);
+    _ = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--assert-max=15" }, 1);
+    try tmp.dir.deleteFile("alias");
     const out = try run(alloc, tmp.dir, &.{ "--duplicates", "-L", "--min=4" }, 0);
     try expect(contains(out, "3 copies  8 duplicate bytes"));
     try expect(contains(out, "Duplicate total: 8 bytes"));

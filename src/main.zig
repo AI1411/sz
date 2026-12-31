@@ -232,7 +232,11 @@ fn run() !void {
     const elapsed_ms = scan.elapsed_ms;
     var caches = reports.Caches{};
     if (parsed.output == .cache) caches.collect(&filtered_root);
-    checkLimit(&parsed, if (parsed.output == .cache) caches.total else filtered_root.total_size);
+    checkLimit(&parsed, switch (parsed.output) {
+        .cache => caches.total,
+        .duplicates => candidates.totalSize(),
+        else => filtered_root.total_size,
+    });
 
     var stdout_buffer: [8192]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
