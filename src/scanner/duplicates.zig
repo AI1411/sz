@@ -89,6 +89,12 @@ pub const Candidates = struct {
         };
     }
 
+    pub fn totalSize(self: *Candidates) u64 {
+        var total: u64 = 0;
+        for (self.files.values()) |file| total += file.size;
+        return total;
+    }
+
     pub fn render(self: *Candidates, writer: *std.Io.Writer, follow: bool) !bool {
         const files = self.files.values();
         std.mem.sort(Candidate, files, {}, Candidate.bySize);
