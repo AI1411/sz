@@ -387,6 +387,7 @@ fn scanPath(allocator: std.mem.Allocator, parsed: *const args_mod.Args, path: []
 fn measureBudget(parsed: *const args_mod.Args, filters: Filters, root: *const types.DirEntry, rule: budget.Rule) !?u64 {
     const entry = budget.find(root, rule.path) orelse return null;
     if (entry == root) return root.total_size;
+    if (!parsed.cross_mount and entry.dev != root.dev) return null;
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const path = try std.fs.path.join(scratch.allocator(), &.{ parsed.path, rule.path });
