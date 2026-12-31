@@ -2110,6 +2110,10 @@ test "deleteItem: success subtracts size and counts from parent and root" {
     try std.testing.expectEqual(@as(u64, 60), root_children[0].total_size);
     try std.testing.expectEqual(@as(u32, 2), root_children[0].file_count);
     try std.testing.expectEqual(@as(u32, 1), root_children[0].dir_count);
+    const updated = makeEntry("root", 80, &.{});
+    var refreshed = try state.refreshed(&updated);
+    defer refreshed.deinit();
+    try std.testing.expectEqual(@as(i128, -20), growth(&updated, &refreshed.sort_cache.baseline));
     // root: 100-20, files 4-1, dirs 3-1
     try std.testing.expectEqual(@as(u64, 80), root.total_size);
     try std.testing.expectEqual(@as(u32, 3), root.file_count);
