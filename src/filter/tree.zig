@@ -145,6 +145,7 @@ pub fn filterTree(
         .mtime = entry.mtime,
         .dev = entry.dev,
         .ino = entry.ino,
+        .git_root = entry.git_root,
     };
 }
 

@@ -32,6 +32,7 @@ pub const ScanNode = struct {
     /// この fd の dev / ino。パスを開き直さずに残す。
     dev: u64 = 0,
     ino: u64 = 0,
+    git_root: bool = false,
 
     pub fn addSize(self: *ScanNode, size: u64) void {
         self.total_size +%= size;
@@ -62,6 +63,7 @@ pub const WorkerContext = struct {
     /// 空でなければ、一致したファイルだけを集計する。
     /// ディレクトリ名が一致した場合はそのディレクトリ以下を全て集計する。
     only_patterns: []const []const u8 = &.{},
+    projects: bool = false,
     cache_names: []const []const u8 = &.{},
     file_report: ?*@import("ranking.zig").FileReport = null,
     /// --exclude / --preset dev。一致したディレクトリは開かずキューに載せない。
@@ -96,12 +98,14 @@ fn directorySelectsAllFiles(ctx: *const WorkerContext, node: *const ScanNode) bo
 }
 
 // キャッシュ外のリンクが先に inode を取得しないよう、集計対象を走査時に絞る。
-fn inCache(names: []const []const u8, node: *const ScanNode) bool {
+fn inCache(names: []const []const u8, node: *const ScanNode, projects: bool) bool {
+    var found_cache = false;
     var current: ?*const ScanNode = node;
     while (current) |dir| : (current = dir.parent) {
         for (names) |name| {
-            if (std.mem.eql(u8, name, dir.name)) return true;
+            if (std.mem.eql(u8, name, dir.name)) found_cache = true;
         }
+        if (found_cache and (!projects or dir.git_root)) return true;
     }
     return false;
 }
@@ -112,7 +116,7 @@ const FileSelection = enum {
     matching,
 
     fn forDirectory(ctx: *const WorkerContext, node: *const ScanNode) FileSelection {
-        if (ctx.cache_names.len != 0 and !inCache(ctx.cache_names, node)) return .skip;
+        if (ctx.cache_names.len != 0 and !inCache(ctx.cache_names, node, ctx.projects)) return .skip;
         return if (directorySelectsAllFiles(ctx, node)) .all else .matching;
     }
 };
@@ -438,6 +442,14 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
     node.ino = inoToU64(dir_stat.ino);
     if (!ctx.cross_mount and dir_stat.dev != ctx.root_dev) return;
 
+    // Check before scheduling children, even when --exclude hides .git.
+    if (ctx.projects) {
+        if (posix.fstatat(dir.fd, ".git", posix.AT.SYMLINK_NOFOLLOW)) |marker| {
+            node.git_root = posix.S.ISDIR(marker.mode) or posix.S.ISREG(marker.mode);
+        } else |err| {
+            if (err != error.FileNotFound) recordScanError(ctx, item.path, ".git", err);
+        }
+    }
     const selection = FileSelection.forDirectory(ctx, node);
 
     var batch = DirBatch{};
@@ -449,6 +461,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
             recordScanError(ctx, item.path, null, err);
             break;
         } orelse break;
+        if (ctx.projects and std.mem.eql(u8, entry.name, ".git")) continue;
         var kind = entry.kind;
         if (kind == .unknown) {
             const st = dir.statFile(entry.name) catch |err| {
