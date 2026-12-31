@@ -50,3 +50,17 @@ pub fn render(rows: []Row, color: bool) !void {
     }
     try writer.flush();
 }
+
+pub fn renderExtensions(writer: *std.Io.Writer, groups: []@import("../scanner/ranking.zig").Extensions.Group, total: u64) !void {
+    const Group = @import("../scanner/ranking.zig").Extensions.Group;
+    std.mem.sort(Group, groups, {}, Group.descending);
+    if (groups.len == 0) return writer.writeAll("No matching entries\n");
+    try writer.writeAll("        SIZE      FILES    SHARE  EXTENSION\n");
+    for (groups) |group| {
+        var buf: [16]u8 = undefined;
+        const share = if (total == 0) 0 else 100 * @as(f64, @floatFromInt(group.size)) / @as(f64, @floatFromInt(total));
+        try writer.print("{s:>12}  {d:>9}  {d:>6.1}%  ", .{ size_fmt.fmt(&buf, group.size), group.count, share });
+        try term_safe.write(writer, if (group.suffix.len == 0) "(none)" else group.suffix);
+        try writer.writeByte('\n');
+    }
+}

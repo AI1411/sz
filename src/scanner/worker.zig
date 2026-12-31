@@ -314,7 +314,11 @@ fn accountFile(selection: FileSelection, ctx: *WorkerContext, dir: std.fs.Dir, n
     if (ctx.file_report) |report| {
         if (nameExcluded(ctx, name) or !report.matches(size, getStatMtime(os_stat))) return;
         // 順位はパス単位、容量の合計は inode 単位で判定する。
-        report.ranking.consider(node.path, name, size) catch |err| recordScanError(ctx, node.path, name, err);
+        const collected = switch (report.target) {
+            .files => |ranking| ranking.consider(node.path, name, size),
+            .ext => |groups| groups.add(name, size, if (os_stat.nlink > 1) inodeKey(os_stat.dev, os_stat.ino) else null),
+        };
+        collected catch |err| recordScanError(ctx, node.path, name, err);
     }
     noteFileMtime(node, os_stat);
     if (ctx.hardlinks.claimSize(os_stat.dev, os_stat.ino, unsignedStatInt(os_stat.nlink))) {
