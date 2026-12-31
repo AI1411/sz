@@ -537,7 +537,7 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
         result.max_size_str = try allocator.dupe(u8, s);
     }
     switch (result.output) {
-        .save, .compare => |*path| path.* = try allocator.dupe(u8, path.*),
+        .save, .compare, .budget => |*path| path.* = try allocator.dupe(u8, path.*),
         else => {},
     }
     if (result.older_str) |s| {

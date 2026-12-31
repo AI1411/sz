@@ -132,3 +132,28 @@ test "ranking considers every linked path while the limit counts an inode once" 
     const out = try run(arena.allocator(), tmp.dir, &.{ "-j1", "--files", "-t1", "--assert-max=8" }, 0);
     try expect(contains(out, "/a/link"));
 }
+
+test "directory budgets report every limit and fail closed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try tmp.dir.makePath("dist/app/js");
+    try tmp.dir.writeFile(.{ .sub_path = "dist/app/js/main", .data = "1234" });
+    const args: []const []const u8 = &.{ "--budget=config.json", "dist" };
+    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = 
+        \\{"app/js":"4B",".":"1MB"}
+    });
+    const ok = try run(alloc, tmp.dir, args, 0);
+    try expect(contains(ok, "4 / 4 bytes  OK"));
+    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = 
+        \\{"app/js":"3B","images":"1MB"}
+    });
+    const fail = try run(alloc, tmp.dir, args, 1);
+    try expect(contains(fail, "OVER") and contains(fail, "missing"));
+    for ([_][]const u8{ "{}", "{\"..\":\"2B\"}", "{\"app\":1}", "{\"app\":\"x\"}", "{\".\":\"1\",\".\":\"2\"}" }) |data| {
+        try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = data });
+        _ = try run(alloc, tmp.dir, args, 1);
+    }
+}
