@@ -185,3 +185,18 @@ test "project cache ownership is independent of worker order" {
         try expect(contains(out, "/a\n") and !contains(out, "/z\n"));
     }
 }
+
+test "project follows a linked Git marker only with -L" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.makePath("repo/target");
+    try tmp.dir.makeDir("metadata");
+    try tmp.dir.symLink("../metadata", "repo/.git", .{});
+    try tmp.dir.writeFile(.{ .sub_path = "repo/target/out", .data = "123" });
+    const skipped = try run(arena.allocator(), tmp.dir, &.{"--group-by=project"}, 0);
+    try expect(contains(skipped, "No matching"));
+    const followed = try run(arena.allocator(), tmp.dir, &.{ "--group-by=project", "-L" }, 0);
+    try expect(contains(followed, "/repo\n"));
+}

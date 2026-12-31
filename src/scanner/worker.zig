@@ -466,7 +466,7 @@ fn processDir(ctx: *WorkerContext, allocator: std.mem.Allocator, item: queue_mod
 
     // Check before scheduling children, even when --exclude hides .git.
     if (ctx.projects) {
-        if (posix.fstatat(dir.fd, ".git", posix.AT.SYMLINK_NOFOLLOW)) |marker| {
+        if (posix.fstatat(dir.fd, ".git", if (ctx.follow_symlinks) 0 else posix.AT.SYMLINK_NOFOLLOW)) |marker| {
             node.git_root = posix.S.ISDIR(marker.mode) or posix.S.ISREG(marker.mode);
         } else |err| {
             if (err != error.FileNotFound) recordScanError(ctx, item.path, ".git", err);
