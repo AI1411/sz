@@ -51,6 +51,7 @@ const Candidate = struct {
             remaining -= n;
         }
         if (!self.sameFile(try posix.fstat(file.handle))) return error.FileChanged;
+        if (try file.read(buffer[0..1]) != 0) return error.FileChanged;
         hasher.final(&self.digest);
     }
 
