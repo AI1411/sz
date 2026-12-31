@@ -19,10 +19,12 @@ pub const Output = union(enum) {
     quiet,
     compare: []const u8,
     save: []const u8,
+    budget: []const u8,
     json,
     csv,
     interactive,
     flat,
+    duplicates,
     files,
     cache,
     ext,
@@ -148,6 +150,8 @@ fn rejectDuplicate(option: []const u8) !void {
 const Parser = struct {
     path: []const u8 = default_path,
     paths: Paths = .{},
+    budget: ?[]const u8 = null,
+    duplicates: bool = false,
     files: bool = false,
     group_by: ?Output = null,
     growth_limit: ?u64 = null,
@@ -371,6 +375,9 @@ const Parser = struct {
             try takeFlag(name, inline_value, &self.json);
         } else if (std.mem.eql(u8, name, "--csv")) {
             try takeFlag(name, inline_value, &self.csv);
+        } else if (std.mem.eql(u8, name, "--budget")) {
+            if (self.budget != null) return rejectDuplicate(name);
+            self.budget = try optionValue(argv, index, name, inline_value, "JSON file");
         } else if (std.mem.eql(u8, name, "--save")) {
             try self.takeSave(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--apparent")) {
@@ -379,6 +386,8 @@ const Parser = struct {
             try self.takeOlder(argv, index, name, inline_value);
         } else if (std.mem.eql(u8, name, "--assert-max")) {
             try self.takeAssertMax(argv, index, name, inline_value);
+        } else if (std.mem.eql(u8, name, "--duplicates")) {
+            try takeFlag(name, inline_value, &self.duplicates);
         } else if (std.mem.eql(u8, name, "--files")) {
             try takeFlag(name, inline_value, &self.files);
         } else if (std.mem.eql(u8, name, "--group-by")) {
@@ -438,10 +447,12 @@ const Parser = struct {
             .output = if (validate) try resolveOutput(&.{
                 .{ .name = "--compare", .mode = if (self.compare_path) |path| .{ .compare = path } else null },
                 .{ .name = "--save", .mode = if (self.save_path) |path| .{ .save = path } else null },
+                .{ .name = "--budget", .mode = if (self.budget) |path| .{ .budget = path } else null },
                 .{ .name = "--json", .mode = if (self.json) .json else null },
                 .{ .name = "--csv", .mode = if (self.csv) .csv else null },
                 .{ .name = "--interactive", .mode = if (self.interactive) .interactive else null },
                 .{ .name = "--flat", .mode = if (self.flat) .flat else null },
+                .{ .name = "--duplicates", .mode = if (self.duplicates) .duplicates else null },
                 .{ .name = "--files", .mode = if (self.files) .files else null },
                 .{ .name = "--group-by", .mode = self.group_by },
                 .{ .name = "multiple paths", .mode = if (self.paths.len > 1) .multiple else null },
@@ -537,7 +548,7 @@ pub fn parse(allocator: std.mem.Allocator) !Args {
         result.max_size_str = try allocator.dupe(u8, s);
     }
     switch (result.output) {
-        .save, .compare => |*path| path.* = try allocator.dupe(u8, path.*),
+        .save, .compare, .budget => |*path| path.* = try allocator.dupe(u8, path.*),
         else => {},
     }
     if (result.older_str) |s| {
